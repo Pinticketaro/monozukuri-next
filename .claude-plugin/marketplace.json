@@ -1,0 +1,15 @@
+{
+  "name": "pinticketaro-next",
+  "description": "Systematic mechanical design, multi-process DFM, and build123d CAD plugin for personal makers and hardware creators",
+  "owner": {
+    "name": "Pinticketaro"
+  },
+  "plugins": [
+    {
+      "name": "monozukuri-next",
+      "source": "./plugins/monozukuri-next",
+      "description": "Production-ready mechanical & mechatronic design with build123d, V-Model engineering workflow, K0-K12 kinematic/DFM verification, and interactive 3D review across 3D printing, laser cutting, CNC machining, and sheet metal.",
+      "version": "0.1.0"
+    }
+  ]
+}

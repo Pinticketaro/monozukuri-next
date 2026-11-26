@@ -1,0 +1,22 @@
+{
+  "name": "monozukuri-next",
+  "version": "0.1.0",
+  "description": "build123d と機械設計工学（V字モデル・厳密拘束・公理的設計・DFMA）で、3Dプリント・レーザー・CNC切削・板金・可動機構を製造データまで仕上げるプラグイン。English / 日本語対応。",
+  "author": {
+    "name": "Pinticketaro"
+  },
+  "keywords": [
+    "mechanical-design",
+    "build123d",
+    "cad",
+    "dfm",
+    "dfam",
+    "3d-printing",
+    "laser-cutting",
+    "cnc",
+    "sheet-metal",
+    "kinematics",
+    "step"
+  ],
+  "license": "MIT"
+}

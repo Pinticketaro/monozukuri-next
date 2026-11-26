@@ -1,0 +1,122 @@
+# V-Model Mechanical Design Protocol (`mech-v-model.md`)
+
+This reference defines the upstream engineering synthesis workflow (Left Wing of the VDI/VDE 2206 V-Model) used in **Tier 2** and **Tier 3** projects before writing `build123d` geometry in `model.py`.
+
+---
+
+## 1. Complexity Tier Classification
+
+| Tier | Trigger Criteria | Upstream Requirement | Gate Behavior |
+|---|---|---|---|
+| **Tier 1** | Single static part, no fasteners/mating parts, no electronics | Minimal datum & process DFM check | Direct build → `0 blockers` → present `v01` |
+| **Tier 2** | Multi-part static assembly, bolted/tabbed enclosure, PCB housing, bent sheet-metal chassis, or multi-setup CNC bracket | Full `design/spec_vNN.json` (L1–L5) authored internally | Internal self-repair loop until `0 blockers` → present `v01` |
+| **Tier 3** | Moving mechanism (`RevoluteJoint` / `LinearJoint`), motor/actuator, bearings, gears, cams, springs, gravity tracks, or sensors | Full `design/spec_vNN.json` (L1–L5) + **Stage 0 Concept Gate** | Present concise Concept & Architecture Brief + max 4 questions → user confirms → build `v01` |
+
+---
+
+## 2. Five Upstream Engineering Layers (L1–L5)
+
+### Layer 1: Task Clarification & 3-Flow Function Structure (Pahl & Beitz / VDI 2221)
+Decompose the system into three physical flows to prevent missing organs or invalid physics:
+1. **Energy & Load Flow (`energy_flow`)**:
+   - Power source (USB-C 5V, LiPo, manual torque, gravity) → conversion/transmission → working organ → reaction path to ground/clamp.
+   - Identify primary load vectors (gravity $\vec{g}$, inertial/centrifugal acceleration in moving vehicles, hand force during button press or cable insertion).
+2. **Material & Payload Flow (`material_flow`)**:
+   - Record both `max_envelope` $[W, D, H]$ (must fit inside) and `min_cross_section` $d_{\min}$ (must NOT fall through drain holes or slots: enforce $d_{\text{hole}} < d_{\min}$).
+3. **Signal & External Interface Flow (`signal_and_io`)**:
+   - **Mandatory Homing Rule**: Any open-loop relative actuator (stepper motor, continuous servo) indexing discrete states MUST define an origin/homing reference (e.g., Hall sensor + magnet, optical interrupter, mechanical hard-stop, or explicit manual knob).
+   - Enumerate every `external_interface` requiring unobstructed access from outside the assembly: connectors (USB-C, barrel jack, JST), switches/buttons, display windows (field-of-view cone), battery doors, and SD slots.
+
+### Layer 2: Kinematics, Power Transmission & Exact Constraint (Blanding / Kutzbach)
+Every rigid body in 3D has **6 Degrees of Freedom**: $(T_x, T_y, T_z, R_x, R_y, R_z)$.
+1. **Static Parts (Exact 6-DOF Constraint)**:
+   - Every stationary part (including PCBs, bezels, clamps, covers) must have all 6 DOFs constrained relative to the primary frame datum.
+   - **No Underconstraint**: Unlocated PCBs or panels that can slide $\pm X/Y$ fail `K4`; disconnected parts fail `K9-graph`.
+   - **No Brittle Overconstraint**: Never press-fit brittle laser-cut acrylic (`fab-requirements`). Absorb sheet-thickness tolerances via clearance holes + fasteners, slots, or compliant foam gaskets compressed against hard boss stops.
+2. **Moving Joints & Kutzbach-Grübler Mobility**:
+   - Declare joint type (`Revolute`, `Linear`, `Cylindrical`) and motion bounds `[min, max]`.
+   - **Locating vs. Non-Locating Bearing Rule**: When supporting one shaft on two coaxial bearings across printed/laser/bent frames, designate **one bearing as `locating`** (axially captured by shoulders/retainers) and **the second as `non_locating` (`floating`)** (axial slide clearance in housing or on journal) so frame tolerance stack-ups never bind the bearings.
+   - **Positive Torque Transmission Rule**: A rotational bearing *releases* $R_{\text{axis}}$ relative to the frame; a drive coupling *locks* $R_{\text{axis}} = 0$ relative to the driving shaft. Always specify an explicit form-fit or clamped flat (`double_d`, `single_d`, `keyway`, `set_screw_flat`, `cross_pin`, `spline`). Plain round clearance holes on motor shafts are strictly forbidden (`K9-rot` blocker).
+
+### Layer 3: Master Skeleton, Datum Flow Chain & Envelopes (Whitney DFC)
+1. **Global Coordinate Convention**: Default $Z=0$ at bottom resting plane (`+Z` up), `-Y` front (primary user view), `+Y` rear, `X=0` left-right symmetry plane (`-X` left, `+X` right).
+2. **Datum Flow Chain (DFC) & Key Characteristics (KCs)**:
+   - Define directed locating arcs (`Part A locates Part B`) as a DAG rooted at the base/frame datum.
+   - List all **Key Characteristics (`kcs`)** — functional gaps, overlaps, or alignments (e.g., flap-to-stopper overlap, optical sensor gap, gear center distance) — and keep their DFC path as short as possible (1–2 interfaces).
+3. **Keepout & Swept Envelopes**:
+   - **COTS Maximum Keepouts**: Always model COTS bodies at **datasheet maximum (`Max`) dimensions**, plus solder/THT pin protrusion (`3.5 mm` typical unless measured), wire exit bend radius, connector overmold plug prism extending past the outer wall (`K2-io`), and JIS/ISO wrench/screwdriver access cylinders.
+   - **Kinematic Swept Envelopes**: Compute the swept volume of all rotating/translating features (including bolt heads and nuts mounted on rotors!) across their full range of motion (`K10-sweep`). Stationary parts must never enter this envelope.
+
+### Layer 4: Uncoupled Parameter DAG & Worst-Case Stack-Up (Suh Axiomatic Design)
+1. **Triangular / Diagonal Design Matrix (`params/vNN.json` DAG)**:
+   - Organize parameters strictly top-down without cycles:
+     `Root 1: Immutable COTS & Payload Dims` + `Root 2: Process Variables (fab)` → `Skeleton Layout DPs` → `Derived Feature DPs ("expr")`
+   - If adjusting one parameter violates two competing functional requirements (coupled loop), add an independent geometric feature or split the axis rather than tuning numbers blindly.
+2. **Worst-Case 1D Tolerance Loops**:
+   - Personal and low-volume builds use **worst-case** stack-up (never statistical RSS):
+     $$G_{\min} = \sum L_{+,\min} - \sum L_{-,\max} \ge C_{\text{req}}, \qquad G_{\max} = \sum L_{+,\max} - \sum L_{-,\min} \le G_{\text{max\_allow}}$$
+
+### Layer 5: Assembly Sequence (DFA) & Process Selection (DFM / DfAM)
+1. **Part Consolidation vs. Intentional DfAM Split (4 Criteria)**:
+   Keep two adjacent components separate **if and only if** at least one applies:
+   - (1) Relative motion during operation;
+   - (2) Different material or physical isolation required;
+   - (3) Separate removal required to assemble/service internal parts;
+   - (4) **Digital-Fab Criterion #4**: Combining them forces primary bending tension across weak FDM Z-layer interfaces, creates massive internal support towers, or creates unmachinable CNC undercuts / impossible sheet-metal bends.
+2. **Collision-Free Assembly Tree (`assembly_sequence`)**:
+   - Specify an ordered sequence of `(part_key, insert_vec, fastener_group, is_service_cover)` from base datum to final service cover. Verify that both the part and its fastening tool have a clear insertion path (`K5`).
+
+---
+
+## 3. Schema for `design/spec_vNN.json`
+
+```json
+{
+  "tier": 3,
+  "flows": {
+    "energy": "USB-C 5V -> driver_pcb -> stepper_28byj48 -> double_d_hub -> rotor -> flaps",
+    "material": {"payload": "none", "min_cross_section_mm": null},
+    "signal_and_io": {
+      "homing": {"method": "hall_sensor_a3144_plus_magnet", "target_part": "rotor_left"},
+      "external_interfaces": [
+        {"id": "usb_c_power", "part": "driver_pcb", "dir": [0, 1, 0], "plug_w": 12.4, "plug_h": 6.6}
+      ]
+    }
+  },
+  "datums": {
+    "root": "bottom_plate",
+    "dfc": [
+      ["bottom_plate", "side_left", "tab_slot_plus_m3"],
+      ["side_left", "motor_bracket", "3x_m3_bolted"],
+      ["motor_bracket", "stepper_28byj48", "2x_m3_ears"]
+    ]
+  },
+  "joints_and_drives": [
+    {
+      "parent": "stepper_28byj48",
+      "child": "rotor_left",
+      "kind": "driven_rigid",
+      "axis": "x",
+      "drive_lock": "double_d",
+      "center_yz": [0.0, 68.0]
+    },
+    {
+      "parent": "bearing_608",
+      "child": "rotor_right",
+      "kind": "revolute",
+      "axis": "x",
+      "bearing_role": "non_locating",
+      "range_deg": [0, 360]
+    }
+  ],
+  "kcs": [
+    {"id": "kc_stopper_overlap", "target_mm": [1.5, 3.0], "parts": ["top_stopper", "flaps_active"]},
+    {"id": "kc_tiebolt_to_bearing", "min_mm": 1.5, "parts": ["rotor_tie_bolts", "bearing_holder"]}
+  ],
+  "assembly_sequence": [
+    {"step": 1, "part": "bottom_plate", "insert_dir": [0, 0, 0]},
+    {"step": 2, "part": "bottom_frame", "insert_dir": [0, 0, -1]},
+    {"step": 9, "part": "rear_plate", "insert_dir": [0, -1, 0], "service_cover": true}
+  ]
+}
+```
