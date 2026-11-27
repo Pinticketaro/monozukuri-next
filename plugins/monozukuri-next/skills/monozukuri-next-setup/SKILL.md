@@ -7,7 +7,7 @@ description: >
   Python environment, build123d/OCP, manifold3d, trimesh, networkx, Playwright Chromium, Three.js, or CJK font.
   Provisions an isolated Python 3.12 virtual environment at ~/.monozukuri-next/venv via uv and initializes the
   independent library at ~/.monozukuri-next/library/, verifying B-rep export, mesh checks, and headless rendering.
-license: MIT
+license: UNLICENSED
 compatibility: >
   Local Coding Agents (Claude Code, Antigravity, Codex) on macOS, Linux, and Windows (PowerShell, Git Bash, WSL2),
   including SSH / Dev Container environments. Requires Git, ~2.0 GB free disk space, and internet access for

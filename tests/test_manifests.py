@@ -15,6 +15,7 @@ from urllib.parse import unquote
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PLUGIN_NAME = "monozukuri-next"
+EXPECTED_LICENSE = "UNLICENSED"
 EXPECTED_SKILLS = (
     "monozukuri-next-setup",
     "monozukuri-next-design",
@@ -311,10 +312,22 @@ def check_manifests(repo_root: Path) -> Tuple[List[str], str]:
                 f"{label} plugin.json name '{manifest.get('name')}' != '{PLUGIN_NAME}'"
             )
 
-    if claude_manifest.get("license") != "MIT":
+    if claude_manifest.get("license") != EXPECTED_LICENSE:
         errors.append(
-            f"claude plugin.json license must be 'MIT', got {claude_manifest.get('license')!r}"
+            f"claude plugin.json license must be {EXPECTED_LICENSE!r}, got {claude_manifest.get('license')!r}"
         )
+
+    license_path = repo_root / "LICENSE"
+    if not license_path.is_file():
+        errors.append(f"missing required LICENSE file: {license_path}")
+    else:
+        license_text = license_path.read_text(encoding="utf-8")
+        if not license_text.strip():
+            errors.append(f"LICENSE file must not be empty: {license_path}")
+        elif "MIT License" in license_text or EXPECTED_LICENSE not in license_text:
+            errors.append(
+                f"{license_path}: LICENSE must declare {EXPECTED_LICENSE} (not MIT)"
+            )
 
     mkt_ver = entry.get("version") if isinstance(entry, dict) else None
     claude_ver = claude_manifest.get("version")
@@ -385,9 +398,9 @@ def check_skills(repo_root: Path, expected_version: str) -> List[str]:
             errors.append(
                 f"{skill_md}: frontmatter 'description' must include quoted bilingual (ja/en) triggers"
             )
-        if fm.get("license") != "MIT":
+        if fm.get("license") != EXPECTED_LICENSE:
             errors.append(
-                f"{skill_md}: frontmatter license must be 'MIT', got {fm.get('license')!r}"
+                f"{skill_md}: frontmatter license must be {EXPECTED_LICENSE!r}, got {fm.get('license')!r}"
             )
         if not _is_nonempty_str(fm.get("compatibility")):
             errors.append(f"{skill_md}: missing frontmatter 'compatibility'")
@@ -855,6 +868,7 @@ class TestGateLogic(unittest.TestCase):
         (plugin_dir / ".antigravity-plugin" / "plugin.json").write_text(
             json.dumps(agy_data), encoding="utf-8"
         )
+        (root / "LICENSE").write_text(f"{EXPECTED_LICENSE}\n", encoding="utf-8")
 
     def test_m1_manifest_empty_and_wrong_types_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -879,7 +893,7 @@ class TestGateLogic(unittest.TestCase):
                     "version": "   ",
                     "description": 123,
                     "author": {"name": ["bad"]},
-                    "license": "MIT",
+                    "license": EXPECTED_LICENSE,
                 },
                 {
                     "name": PLUGIN_NAME,
@@ -923,7 +937,7 @@ class TestGateLogic(unittest.TestCase):
                     "version": "0.1.0",
                     "description": "d",
                     "author": {"name": "Owner"},
-                    "license": "MIT",
+                    "license": EXPECTED_LICENSE,
                 },
                 {
                     "name": PLUGIN_NAME,
@@ -956,7 +970,7 @@ class TestGateLogic(unittest.TestCase):
                     "version": "0.1.0",
                     "description": "d",
                     "author": {"name": "Owner"},
-                    "license": "MIT",
+                    "license": EXPECTED_LICENSE,
                 },
                 {
                     "name": PLUGIN_NAME,
@@ -979,18 +993,57 @@ class TestGateLogic(unittest.TestCase):
                 if idx == 0:
                     (sdir / "SKILL.md").write_text(
                         f"---\nname: {name}\ndescription: >+\n  \"build123d で設計する\"\n"
-                        f"license: MIT\ncompatibility: macOS\nmetadata:\n  phase: p1\n---\n",
+                        f"license: {EXPECTED_LICENSE}\ncompatibility: macOS\nmetadata:\n  phase: p1\n---\n",
                         encoding="utf-8",
                     )
                 else:
                     (sdir / "SKILL.md").write_text(
                         f"---\nname: {name}\ndescription: >\n  \"設計する\" \"design a part\"\n"
-                        f"license: MIT\ncompatibility: macOS\nmetadata:\n  version: \"0.1.0\"\n---\n",
+                        f"license: {EXPECTED_LICENSE}\ncompatibility: macOS\nmetadata:\n  version: \"0.1.0\"\n---\n",
                         encoding="utf-8",
                     )
             errors = check_skills(root, "")
             self.assertTrue(any("bilingual" in err for err in errors))
             self.assertTrue(any("metadata.version" in err for err in errors))
+
+    def test_unlicensed_gate_rejects_mit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._write_manifests(
+                root,
+                {
+                    "name": "mkt",
+                    "description": "d",
+                    "owner": {"name": "Owner"},
+                    "plugins": [
+                        {
+                            "name": PLUGIN_NAME,
+                            "source": f"./plugins/{PLUGIN_NAME}",
+                            "description": "d",
+                            "version": "0.1.0",
+                        }
+                    ],
+                },
+                {
+                    "name": PLUGIN_NAME,
+                    "version": "0.1.0",
+                    "description": "d",
+                    "author": {"name": "Owner"},
+                    "license": "MIT",
+                },
+                {
+                    "name": PLUGIN_NAME,
+                    "displayName": PLUGIN_NAME,
+                    "version": "0.1.0",
+                    "description": "d",
+                    "author": {"name": "Owner"},
+                },
+            )
+            (root / "LICENSE").write_text("MIT License\n", encoding="utf-8")
+            errors, _ = check_manifests(root)
+            joined = "\n".join(errors)
+            self.assertIn("plugin.json license", joined)
+            self.assertIn("LICENSE must declare", joined)
 
     def test_m4_markdown_links_fences_backticks_and_ref_links(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

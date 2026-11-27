@@ -8,7 +8,7 @@ description: >
   Serves the interactive local review board (3D GLB with per-part toggles, exploded-view and joint-angle
   sliders, K0-K12 verification badges with auto-sliced cross-sections, EN/JA switch, version diff, and
   one-click STEP/3MF/DXF/SVG manufacturing package download) and drives iterative version updates.
-license: MIT
+license: UNLICENSED
 compatibility: >
   Local Coding Agents (Claude Code, Antigravity, Codex) on macOS, Linux, and Windows (PowerShell, Git Bash, WSL2),
   including SSH / Dev Container environments (supports port-forwarding and 2D PNG fallback). Requires ~/.monozukuri-next/venv.

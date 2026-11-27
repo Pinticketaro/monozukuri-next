@@ -10,7 +10,7 @@ description: >
   Executes a pair-engineering V-Model mechanical design workflow on build123d, checks K0-K12 kinematic and
   DFM criteria, and outputs production-ready STEP, 3MF/STL, kerf-compensated SVG/DXF, unfolded sheet-metal
   DXF files, maintainable code, and documented design rationale.
-license: MIT
+license: UNLICENSED
 compatibility: >
   Local Coding Agents (Claude Code, Antigravity, Codex) on macOS, Linux, and Windows (PowerShell, Git Bash, WSL2),
   including SSH / Dev Container environments. Requires ~/.monozukuri-next/venv (provisioned by monozukuri-next-setup).

@@ -10,6 +10,7 @@ Systematic mechanical & mechatronic engineering tool powered by **build123d** an
 - **Pair Design (Not a Black-Box Generator)**: Implementation bugs (non-watertight solids, missing boolean cuts, stale parameter references) are auto-repaired in the background, while engineering decisions (drive-lock style, bearing pair roles, collision-avoiding dimension/split trade-offs) are surfaced with automated cross-sections and structured options so the developer learns and decides.
 - **Open, Maintainable Deliverables**: Every project outputs production-ready manufacturing files (`STEP`, `DXF`, `3MF`, `SVG`) alongside clean, human-readable `build123d` code (`model.py`) and documented engineering rationale (`docs/decisions.md`, `params/*.json` `basis`).
 - **Canonical English Core + Bilingual Display (`en` / `ja`)**: File paths, JSON keys, CAD identifiers, and skill instructions are unified in English for token efficiency and cross-OS stability; user conversations, review boards, and generated documentation adapt to English or Japanese.
+- **MCP-Ready 3-Layer Architecture (`mnx_core` / `mnx_pro`)**: Thin CLI adapters (`scripts/*.py`) sit over transport-independent pure Python engines split cleanly into `mnx_core` (basic modeling, DAG, static checks `K1`/`K7`/`K8`/`K9-graph`) and `mnx_pro` (kinematics/assembly/PCB checks, CNC/sheet-metal B-rep DFM `K11`/`K12`, supplier preflight & procurement export) so local or remote MCP + MCP Apps UI can wrap the engine without rewriting core logic.
 - **Hybrid & Full-Fabless Manufacturing**: Supports both hybrid workflows (local printer/laser/CNC coupon calibration with `status: "measured"`) and full-fabless workflows (100% online rapid manufacturing using supplier capability specs `status: "supplier"` and `JIS`/`ISO` standards `status: "standard"`).
 
 ## System Requirements & Supported Environments
@@ -31,4 +32,4 @@ Systematic mechanical & mechatronic engineering tool powered by **build123d** an
 
 ## License
 
-MIT
+UNLICENSED — All rights reserved during pre-release development (planned Open-Core split: OSS Core + Commercial Pro / MCP).

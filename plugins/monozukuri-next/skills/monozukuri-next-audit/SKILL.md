@@ -9,7 +9,7 @@ description: >
   Runs fact-based K0-K12 geometric, kinematic, liaison, external-I/O, and B-rep DFM analyzers on both
   monozukuri-next projects and standard STEP/STL/DXF assemblies without modifying the target project
   unless explicitly asked.
-license: MIT
+license: UNLICENSED
 compatibility: >
   Local Coding Agents (Claude Code, Antigravity, Codex) on macOS, Linux, and Windows (PowerShell, Git Bash, WSL2),
   including SSH / Dev Container environments. Requires ~/.monozukuri-next/venv.
