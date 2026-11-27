@@ -16,6 +16,7 @@ All check scripts are **deterministic, fact-only measurement engines**: they com
   1. If any actuator is open-loop incremental (`stepper`, `continuous_servo`) and drives indexed positions, `flows.signal_and_io.homing.method` must be non-empty (`blocker` if missing).
   2. Every entry in `flows.signal_and_io.external_interfaces` must map to an existing `Keepout(kind="io_plug")` (`blocker` if missing).
   3. Every bearing sharing a shaft with $\ge 2$ bearings must declare `bearing_role` with at most one `"locating"` bearing per shaft (`blocker` if two `"locating"` bearings fight axially without compliant preload).
+  4. Driven rotary/linear joints must declare commercial bearing/bushing/metal-shaft support (`blocker` if continuous/motorized motion relies on bare plastic-on-plastic rubbing) and an elementary torque safety margin $\ge 2.5\times$ peak load (`advisory` / `blocker`).
 
 ### `K1` — All-Pairs Static Interference & Minimum Clearance
 - **Input**: Manufactured + COTS solids; `overlap_ok` pair whitelist (e.g., compressed foam gasket).
@@ -99,6 +100,7 @@ Inspects exact OpenCascade B-rep faces/edges:
 2. **Small Concave Fillet Radius & Pocket Aspect Ratio**: Measure radius $R_c$ and axial length $L$ of all concave `GeomAbs_Cylinder` faces. Report $D_{\text{max\_tool}} = 2 R_c$ and $L / (2 R_c)$ (`blocker` if $R_c < R_{\text{min\_supplier}}$; `advisory` if $L / (2 R_c) > 4$, `blocker` if $> 6$).
 3. **6-Direction Tool Visibility (Undercuts)**: Ray-sample non-planar/machined faces along $\pm X, \pm Y, \pm Z$. Faces occluded from all declared setup directions → **`blocker`** (3-axis undercut).
 4. **Minimum Wall Thickness**: Opposing parallel/cylindrical face pair distance `< min_wall(material)` → **`blocker`**.
+5. **Tap Pilot Diameter & Hole Callout Alignment**: Every hole declared `"tapped"` in `hole_callouts` must match the exact **JIS tap pilot drill diameter** (`d_tap`, not nominal thread diameter) in the B-rep geometry (`blocker` if modeled at nominal major diameter).
 
 ### `K12` — Sheet Metal B-rep & Flat-Pattern Analyzer (`process == "sheet_metal"`)
 1. **Thickness Uniformity**: Verify primary opposing sheet faces share uniform thickness $t \pm 0.01\text{ mm}$ → **`blocker`** if variable thickness is modeled without PEM hardware separation.
@@ -106,6 +108,7 @@ Inspects exact OpenCascade B-rep faces/edges:
 3. **Hole-to-Bend Distance**: For every inner loop (hole/slot) on a planar flange, compute minimum distance $d_{\text{bend}}$ to adjacent cylindrical bend tangent edges. If $0 < d_{\text{bend}} < 2t + R_i$ (and loop is not an intentional bend relief) → **`advisory`** (`blocker` if $< t + R_i$).
 4. **Minimum Flange Length**: Distance from outer free edge to bend tangent $< 4t$ → **`advisory` / `blocker`** (per supplier table).
 5. **Unfold Self-Intersection**: Unfold planar + cylindrical face tree into 2D `shapely` polygons using K-factor bend allowance; if unfolded flanges overlap ($\text{area}(F_a \cap F_b) > 10^{-3}\text{ mm}^2$) → **`blocker`**.
+6. **Brake Tooling / Punch Collision Ratio**: Check U-channel flange height vs. base width ($H_{\text{flange}} > W_{\text{base}}$) and aggressive return flanges against standard brake punch clearance (`blocker` / `advisory` per supplier profile).
 
 ---
 

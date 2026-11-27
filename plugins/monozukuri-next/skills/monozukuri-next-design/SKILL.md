@@ -51,7 +51,10 @@ Designs production-ready parts, multi-part enclosures, and moving mechanisms in 
 ## Workflow
 
 ### Step 1: Classify Complexity Tier & Gather Missing Inputs
-1. Inspect `~/.monozukuri-next/library/` via `<python> scripts/library.py list` to surface the user's registered machines, rapid-manufacturing supplier profiles (MISUMI meviy, JLCCNC, JLC3DP, SendCutSend), materials, and COTS parts as top choices.
+1. Follow the **3-Tier Part Sourcing Order**:
+   1. **Built-in Standard Catalog (`mnx_core.catalog`)**: Use bundled offline `JIS`/`ISO` fasteners, bearings (`608ZZ`, etc.), shafts, `2020`/`2040` extrusions, `GT2` pulleys, common actuators (`NEMA17`, `28BYJ-48`, `SG90`), and standard I/O openings first.
+   2. **User Personal Library (`~/.monozukuri-next/library/`)**: Inspect via `<python> scripts/library.py list` for user-measured machines, materials, supplier profiles (MISUMI meviy, JLCCNC, JLC3DP, SendCutSend), and custom COTS parts.
+   3. **Project Imported STEP**: Import KiCad PCB `.step` or custom external STEP components.
 2. Classify the request into one Complexity Tier:
    - **Tier 1 (Single Static Part)**: 1 manufactured part, no moving joints, no PCB/COTS subassembly.
    - **Tier 2 (Multi-Part Static Assembly / Precision CNC or Sheet Metal)**: Multiple mated parts, fasteners/tabs, enclosures with PCBs/connectors (including imported KiCad `STEP` boards), bent sheet metal, or multi-setup CNC parts.
@@ -79,8 +82,8 @@ Read `references/build123d-patterns.md` and `references/dfm-rules.md`, then auth
 - **Parameters DAG (`params/v01.json`)**: Store COTS max envelopes and `fab` process variables as root nodes; express derived dimensions (`screw_len`, `boss_od`, `slot_w`, axial spacers) using `"expr"` formulas so `K7` guarantees zero stale values. Every item carries `unit`, `status`, `basis`, and `label` (`label_ja` when `ja`).
 - **4-Section `model.py` Rule**:
   1. `Skeleton`: Compute master datums, axes, and Key Characteristics (KCs) from `P`. Zero magic coordinate offsets buried inside parts.
-  2. `COTS & Keepouts`: Instantiate COTS solids using **datasheet maximum dimensions**, plus plug insertion prisms (extending outside the enclosure), wire-bend keepouts, and wrench/driver cylinders.
-  3. `Parts & Paired Interfaces`: Build real B-rep geometry (fillets, chamfers, reliefs) and apply **paired interface helpers** (`fastener_pair`, `shaft_hub_pair`, `bearing_seat_pair`, `io_cutout_pair`, `tab_slot_pair`, `sheet_metal_part`) so mating features never drift apart.
+  2. `COTS & Keepouts`: Instantiate built-in catalog hardware (`catalog_part`, `extrusion_frame`) and COTS solids using **datasheet maximum dimensions**, plus plug insertion prisms (extending outside the enclosure), wire-bend + `wire_slack_bay` keepouts, and wrench/driver cylinders.
+  3. `Parts & Paired Interfaces`: Build real B-rep geometry with industrial-grade finish (flush counterbores/countersinks, concentric outer/inner fillets, functional chamfers) and apply **paired interface helpers** (`fastener_pair` with JIS tap pilot holes + `hole_callouts`, `shaft_hub_pair`, `bearing_seat_pair`, `io_cutout_pair`, `tab_slot_pair`, `lip_groove_pair` on split enclosures, `sheet_metal_part`) so mating features never drift apart.
   4. `Assembly & Joints`: Connect parts via `RigidJoint`, `RevoluteJoint`, or `LinearJoint` and attach process/inspection metadata.
 
 ### Step 4: Build, Verify (`K0`–`K12`), and Pair-Resolve Blockers

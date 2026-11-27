@@ -21,6 +21,7 @@ Decompose the system into three physical flows to prevent missing organs or inva
 1. **Energy & Load Flow (`energy_flow`)**:
    - Power source (USB-C 5V, LiPo, manual torque, gravity) → conversion/transmission → working organ → reaction path to ground/clamp.
    - Identify primary load vectors (gravity $\vec{g}$, inertial/centrifugal acceleration in moving vehicles, hand force during button press or cable insertion).
+   - **Actuator Torque Safety Margin**: Estimate peak static + inertial load torque $\tau_{\text{load}}$ and enforce actuator rated/holding torque $\tau_{\text{motor}} \ge 2.5\text{–}3.0 \times \tau_{\text{load}}$ (never stall a low-torque stepper like `28BYJ-48` with an oversized direct-drive rotor).
 2. **Material & Payload Flow (`material_flow`)**:
    - Record both `max_envelope` $[W, D, H]$ (must fit inside) and `min_cross_section` $d_{\min}$ (must NOT fall through drain holes or slots: enforce $d_{\text{hole}} < d_{\min}$).
 3. **Signal & External Interface Flow (`signal_and_io`)**:
@@ -35,6 +36,7 @@ Every rigid body in 3D has **6 Degrees of Freedom**: $(T_x, T_y, T_z, R_x, R_y, 
    - **No Brittle Overconstraint**: Never press-fit brittle laser-cut acrylic (`dfm-rules.md`). Absorb sheet-thickness tolerances via clearance holes + fasteners, slots, or compliant foam gaskets compressed against hard boss stops.
 2. **Moving Joints & Kutzbach-Grübler Mobility**:
    - Declare joint type (`Revolute`, `Linear`, `Cylindrical`) and motion bounds `[min, max]`.
+   - **No Plastic-on-Plastic Primary Bearings**: Never run high-load or continuous rotary/linear motion directly between raw 3D-printed surfaces. Interpose built-in catalog hardware (`608ZZ`/`688ZZ` ball bearings, `LMU` linear bushings, metal shafts, or `2020`/`2040` extrusion rails) and respect the **2:1 linear bearing span rule** to prevent binding/racking.
    - **Locating vs. Non-Locating Bearing Rule**: When supporting one shaft on two coaxial bearings across printed/laser/bent frames, designate **one bearing as `locating`** (axially captured by shoulders/retainers) and **the second as `non_locating` (`floating`)** (axial slide clearance in housing or on journal) so frame tolerance stack-ups never bind the bearings.
    - **Positive Torque Transmission Rule**: A rotational bearing *releases* $R_{\text{axis}}$ relative to the frame; a drive coupling *locks* $R_{\text{axis}} = 0$ relative to the driving shaft. Always specify an explicit form-fit or clamped flat (`double_d`, `single_d`, `keyway`, `set_screw_flat`, `cross_pin`, `spline`). Plain round clearance holes on motor shafts are strictly forbidden (`K9-rot` blocker).
 
@@ -44,7 +46,7 @@ Every rigid body in 3D has **6 Degrees of Freedom**: $(T_x, T_y, T_z, R_x, R_y, 
    - Define directed locating arcs (`Part A locates Part B`) as a DAG rooted at the base/frame datum.
    - List all **Key Characteristics (`kcs`)** — functional gaps, overlaps, or alignments (e.g., flap-to-stopper overlap, optical sensor gap, gear center distance) — and keep their DFC path as short as possible (1–2 interfaces).
 3. **Keepout & Swept Envelopes**:
-   - **COTS Maximum Keepouts**: Always model COTS bodies at **datasheet maximum (`Max`) dimensions**, plus solder/THT pin protrusion (`3.5 mm` typical unless measured), wire exit bend radius, connector overmold plug prism extending past the outer wall (`K2-io`), and JIS/ISO wrench/screwdriver access cylinders.
+   - **COTS Maximum Keepouts**: Always model COTS bodies at **datasheet maximum (`Max`) dimensions**, plus solder/THT pin protrusion (`3.5 mm` typical unless measured), wire exit bend radius + an internal **wire slack bay (`wire_slack_bay`)** so bundled cables never force the cover open, connector overmold plug prism extending past the outer wall (`K2-io`), and JIS/ISO wrench/screwdriver access cylinders.
    - **Kinematic Swept Envelopes**: Compute the swept volume of all rotating/translating features (including bolt heads and nuts mounted on rotors!) across their full range of motion (`K10-sweep`). Stationary parts must never enter this envelope.
 
 ### Layer 4: Uncoupled Parameter DAG & Worst-Case Stack-Up (Suh Axiomatic Design)

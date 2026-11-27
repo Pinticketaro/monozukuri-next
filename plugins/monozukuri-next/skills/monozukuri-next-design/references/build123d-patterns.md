@@ -12,8 +12,9 @@ Never scatter hardcoded numeric offsets (`+ 8.0`, `- 3.2`) across individual par
 from types import SimpleNamespace
 from build123d import *
 from mnx_cad import (
-    PartEntry, Keepout, fastener_pair, shaft_hub_pair,
-    bearing_seat_pair, io_cutout_pair, tab_slot_pair, sheet_metal_part,
+    PartEntry, Keepout, catalog_part, extrusion_frame, gt2_pulley,
+    fastener_pair, shaft_hub_pair, bearing_seat_pair, io_cutout_pair,
+    tab_slot_pair, lip_groove_pair, sheet_metal_part,
 )
 
 def build_project(prm) -> dict:
@@ -64,6 +65,10 @@ Prefer Algebra mode (`Part() + Box(...) - Cylinder(...)`) over deeply nested `wi
   - Filter edges deterministically (`part.edges().filter_by(Axis.Z)` or `part.faces().sort_by(Axis.Z).first.edges()`) rather than fragile index slicing (`edges()[7]`).
   - For FDM bed-contact faces, add a `0.4–0.8 mm × 45°` chamfer on the bottom outer perimeter to suppress elephant's foot (`dfm-rules.md`).
   - For CNC pockets, fillet all vertical internal corners to `radius >= P.cnc_min_tool_r` (e.g., `1.6 mm` for a $\phi 3\text{ mm}$ endmill so tool engagement stays smooth without $90^\circ$ dwell chatter).
+- **Industrial Design & Enclosure Aesthetics Hygiene**:
+  - **Flush or Hidden Fasteners**: Sink visible screw heads flush using `recess="counterbore"` / `"countersink"`, or fasten from the bottom/rear face so bare pan/socket heads do not protrude awkwardly on primary front/top faces.
+  - **Concentric Uniform Wall Fillets**: When rounding outer corners of hollow boxes, keep inner fillet radius consistent with wall thickness ($R_{\text{outer}} = R_{\text{inner}} + t_{\text{wall}}$) rather than thinning corners.
+  - **Functional Chamfer vs. Exterior Fillet Separation**: Reserve small chamfers ($0.4\text{–}0.8\text{ mm} \times 45^\circ$) for assembly lead-ins and FDM bed contact, and reserve smooth fillets ($R \ge 1.5\text{–}3.0\text{ mm}$) for gripped/exterior edges and stress-relief transitions.
 
 ---
 
@@ -86,6 +91,7 @@ part_through, part_target, hw_solid, tool_keepout = fastener_pair(
 )
 ```
 - Automatically prevents bottoming out (`K3`), checks edge distance (`>= 1.5 * d` on acrylic), checks $Z < 0$ base protrusion, and emits a driver/wrench access cylinder (`tool_keepout`).
+- **CNC / Sheet-Metal Tap Drill & Callout Generation**: When `target_kind="tapped"` on CNC or sheet-metal parts, cut the B-rep solid at the exact **JIS tap pilot drill diameter** (e.g., `2.5 mm` for M3, `3.3 mm` for M4) rather than nominal thread diameter so automatic supplier recognition (e.g., MISUMI meviy) succeeds, and auto-record `(hole_id, thread, depth_mm, position_mm)` into `hole_callouts` metadata for the tolerance `PDF` and review guide.
 
 ### 3-2. `shaft_hub_pair`
 ```python
@@ -114,6 +120,7 @@ housing_part, shaft_part, brg_solid = bearing_seat_pair(
 )
 ```
 - Automatically adds inner-ring vs. outer-ring step reliefs (`shoulder_od` / `bore_relief_id`) so the stationary housing never rubs the rotating inner ring (and vice versa).
+- For CNC housings, records `H7` / `g6` fit specifications and bore location into `hole_callouts` metadata so supplier ordering and tolerance `PDF` sheets specify exact bearing fits without ambiguity.
 
 ### 3-4. `io_cutout_pair`
 ```python
@@ -137,6 +144,20 @@ rear_plate, plug_keepout = io_cutout_pair(
   $$BA = \theta_{\text{rad}} \cdot (R_i + K \cdot t)$$
   Emit both the 3D bent `STEP` (`mfg/sheet_metal/<key>.step`) and the unfolded 2D `DXF` (`mfg/sheet_metal/<key>_flat.dxf` with `OUTER_CUT`, `INNER_CUT`, `BEND_UP`, `BEND_DOWN` layers).
 
+### 3-7. `lip_groove_pair` (Split-Enclosure Stepped Lip & Groove)
+```python
+lower_shell, upper_shell = lip_groove_pair(
+    lower_part=case_bottom,
+    upper_part=case_top,
+    split_plane=Plane.XY.offset(P.split_z),
+    lip_h=1.5,
+    lip_w=1.2,
+    reveal_gap=0.4,           # Exterior shadow reveal seam so split misalignment never looks sloppy
+    clr_fit=P.clr_fit,
+)
+```
+- Eliminates plain flat-butt split seams that show unsightly gaps or lateral shift on enclosures.
+
 ---
 
 ## 4. Assembly Joints (`RigidJoint` / `RevoluteJoint` / `LinearJoint`)
@@ -150,3 +171,13 @@ side_left.joints["mount_a"].connect_to(motor_bracket.joints["mount_b"])
 
 RevoluteJoint("drum_axis", to_part=bearing_608, axis=skel.shaft_axis, angular_range=(0, 360))
 ```
+
+---
+
+## 5. Built-in Standard Hardware Catalog (`mnx_core.catalog`)
+
+Always pull standard mechanical elements from the offline built-in `mnx_core.catalog` before hand-coding placeholder shapes or relying on external STEP files:
+- **Fasteners & Positioning (`JIS` / `ISO`)**: M2–M6 socket cap (`ISO 4762` / `JIS B 1176`), pan/countersunk screws, hex nuts, washers, heat-set inserts, hex standoffs, dowel pins, C/E retaining rings (bundled with tap drill, clearance, counterbore, and wrench keepout metadata).
+- **Rotary & Linear Motion**: 600 / 680 / 690 series deep-groove ball bearings (`608ZZ`, `623ZZ`, `688ZZ`, `693ZZ`), `LMU` linear bushings, precision round / single-D / double-D shafts.
+- **Structural Frame & Drive**: `2020` / `2040` aluminum extrusion profiles (5 mm / 6 mm T-slots) with drop-in T-nuts and corner brackets; `GT2` (2 mm pitch) timing pulleys and belt reference dimensions.
+- **Common Actuators & Standard I/O**: `NEMA17`, `28BYJ-48`, `SG90`/`MG90S` servos, and standard `USB-C` / DC barrel / tactile switch cutouts with overmold plug keepouts.
