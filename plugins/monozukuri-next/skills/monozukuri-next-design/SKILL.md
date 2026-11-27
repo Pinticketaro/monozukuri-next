@@ -7,9 +7,7 @@ description: >
   "複数部品の筐体を設計したい", "テストピースを作って", "実測値を反映して", "製造データをエクスポートして",
   "design a mechanism", "build an enclosure with PCB and USB-C", "design a sheet metal bracket",
   "create a CNC part", "generate test coupons", "export STEP / 3MF / kerf-compensated DXF".
-  Executes a pair-engineering V-Model mechanical design workflow on build123d, checks K0-K12 kinematic and
-  DFM criteria, and outputs production-ready STEP, 3MF/STL, kerf-compensated SVG/DXF, unfolded sheet-metal
-  DXF files, maintainable code, and documented design rationale.
+  Executes a pair-engineering V-Model mechanical design workflow on build123d: synthesizes verified physical parameters via deterministic mnx_synth solvers before CAD generation, builds top-down B-rep geometry, checks K0-K12 kinematic and DFM criteria, and outputs production-ready STEP, 3MF/STL, kerf-compensated SVG/DXF, unfolded sheet-metal DXF files, maintainable code, and documented design rationale.
 license: UNLICENSED
 compatibility: >
   Local Coding Agents (Claude Code, Antigravity, Codex) on macOS, Linux, and Windows (PowerShell, Git Bash, WSL2),
@@ -64,13 +62,15 @@ Designs production-ready parts, multi-part enclosures, and moving mechanisms in 
    - **Mating COTS parts / PCB STEP / payload dimensions**: Offer library parts first; otherwise propose standard sizes or ask for datasheet/KiCad `STEP`, marking unverified dimensions `"status": "provisional"`.
    - **Material & workspace folder**.
 
-### Step 2: Upstream Engineering Gate (Tier-Dependent)
-- **Tier 1**: Proceed directly to Step 3.
-- **Tier 2**: Read `references/mech-v-model.md` and construct `design/spec_v01.json` internally (L1–L5: external I/O keepouts, 6-DOF liaison graph, datum skeleton, DAG formulas, assembly sequence) without pausing unless a coupled design decision arises.
+### Step 2: Upstream Synthesis & Engineering Gate (`mnx_synth` Before CAD)
+Never rely on LLM mental math for motor sizing, GT2 belt center distances, bearing spans, worst-case tolerance stack-ups, standard screw lengths, or supplier limits. Before writing `model.py`, run the deterministic pre-CAD solvers via `<python> scripts/synthesize.py <drive|mechanism|tolerance|fastener_beam|shop_limits>` (see `references/mech-v-model.md` §3) to lock physical parameters (`"status": "calculated"` / `"standard"` / `"supplier"`):
+
+- **Tier 1**: Run `shop_limits` and `fastener_beam` (when mounting/cantilever loads exist), then proceed to Step 3.
+- **Tier 2**: Read `references/mech-v-model.md`, run `synthesize.py` (`shop_limits`, `fastener_beam`, `tolerance`), and construct `design/spec_v01.json` internally (L1–L5: external I/O keepouts, 6-DOF liaison graph, datum skeleton, DAG formulas, assembly sequence) without pausing unless a coupled design decision arises.
 - **Tier 3 (Mandatory 2-Stage Concept & Architecture Gate)**:
-  Before writing `model.py`, read `references/mech-v-model.md` and present a concise **Concept & Architecture Brief** (1 short table + max 4 multiple-choice trade-off questions) for user confirmation:
-  1. **3-Flow Function Check**: Energy/drive path, payload/material path, and signal/homing path (e.g., mandatory origin sensor for open-loop steppers).
-  2. **Kinematic & Power Chain**: How torque locks at each driven hub (`double_d`, `keyway`, `set_screw_flat`), and which bearing is `locating` vs. `non_locating`.
+  Before writing `model.py`, read `references/mech-v-model.md`, run `synthesize.py` (`drive`, `mechanism`, `tolerance`, `fastener_beam`, `shop_limits`), and present a concise **Concept & Architecture Brief** backed by the solver's quantitative numbers (1 short table + max 4 multiple-choice trade-off questions) for user confirmation:
+  1. **3-Flow Function & Torque Margin Check**: Energy/drive path, payload/material path, and signal/homing path (e.g., mandatory origin sensor for open-loop steppers, plus `size_drive` load vs. rated torque margin).
+  2. **Kinematic, Belt & Bearing Chain**: How torque locks at each driven hub (`double_d`, `keyway`, `set_screw_flat`), exact standard belt/pulley center distance and 2:1 bearing span from `solve_mechanism`, and which bearing is `locating` vs. `non_locating`.
   3. **Service & Assembly Strategy**: Which cover/panel opens last for assembly, USB/firmware access, and jam clearing.
   Once confirmed, record choices and rationale in `docs/decisions.md` and `design/spec_v01.json`.
 

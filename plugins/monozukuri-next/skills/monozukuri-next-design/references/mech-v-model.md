@@ -70,7 +70,21 @@ Every rigid body in 3D has **6 Degrees of Freedom**: $(T_x, T_y, T_z, R_x, R_y, 
 
 ---
 
-## 3. Schema for `design/spec_vNN.json`
+## 3. Deterministic Engineering Synthesis Tools (`mnx_synth` / `scripts/synthesize.py`)
+
+To guarantee Correct-by-Construction mechanics instead of guessing numbers and fixing them after `K0`–`K12` fails, invoke the five pre-CAD engineering solvers before authoring `params/v01.json` and `model.py`:
+
+| Subcommand / Function | Upstream Layer | Mechanical Theory Solved | Prevented Failure Modes |
+|---|---|---|---|
+| `drive` (`size_drive`) | L1 | Computes rotational inertia, gravity/friction load torque, and selects catalog actuators + reduction ratios meeting safety factor $\ge 2.5\text{–}3.0$ | Stepper stalling, servo sagging, undersized drive torque |
+| `mechanism` (`solve_mechanism`) | L2 | Computes exact shaft center distance $C$ and tensioner stroke matching commercial closed-loop GT2 belt tooth counts ($Z_1, Z_2, N_{\text{belt}}$), plus 2:1 linear/rotary bearing span limits | Non-existent belt lengths, linear racking/binding |
+| `tolerance` (`solve_tolerance_and_dof`) | L2 / L4 | Checks 6-DOF liaison rank (under/over-constraint) and derives worst-case spacer/clearance `expr` formulas from `measured`, `supplier`, and `standard` tolerances | Rattling PCBs, overconstrained acrylic/bearings, stacked-up lid gaps |
+| `fastener_beam` (`size_fastener_and_beam`) | L4 / L5 | Selects real JIS standard screw lengths (`M3x8, 10, 12...`), JIS tap drills, and counterbores from stack thickness; computes cantilever beam stress $\sigma = M/Z$ & deflection $\delta$ (with FDM Z-anisotropy) for bracket/snap-hook thickness | Non-standard screw lengths, snapping hooks, flexing motor brackets |
+| `shop_limits` (`resolve_shop_limits`) | L5 | Resolves supplier-specific K-factor, min inner bend radius, min flange, punch-safe max flange height ratio, and min CNC internal corner radius into `params` root nodes | Post-modeling shop DFM rejection on meviy / JLCCNC / SendCutSend |
+
+---
+
+## 4. Schema for `design/spec_vNN.json`
 
 ```json
 {
