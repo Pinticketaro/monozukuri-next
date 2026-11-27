@@ -40,8 +40,10 @@ Manages the local review server (`serve_review.py`), reads viewer feedback (`rev
    - Side-by-side visual comparison (`compare.png`), parameter changes, and impact trace along the `expr` DAG.
 4. **Structured Questions & Local Feedback**:
    - Interactive choice/yes-no cards and freeform per-part comments saved to `review/feedback_local.json`.
-5. **One-Click `EN / JA` Toggle & Manufacturing Package Export**:
-   - Downloads a version-tagged ZIP containing `mfg/step/`, `mfg/print/` (`3MF`/`STL`), `mfg/cut2d/` (kerf-compensated `SVG`/`DXF`), `mfg/sheet_metal/` (3D `STEP` + flat-pattern `DXF`), `docs/bom.csv`, and `docs/assembly.md`.
+5. **One-Click `EN / JA` Toggle & Tiered Manufacturing Package Export**:
+   - Downloads a version-tagged ZIP partitioned by export tier:
+     - **`free` tier** (local desktop machines & inspection): `mfg/print/` (`3MF`/`STL`), `mfg/cut2d/` (`SVG`), preview `GLB`/`PNG`, `docs/bom.csv`, and `docs/assembly.md`.
+     - **`pro` tier** (external suppliers, metal fabrication & CAD hand-off): `mfg/step/` (`STEP`), `mfg/cut2d/` (`DXF`), `mfg/sheet_metal/` (3D `STEP` + flat-pattern `DXF`), tolerance drawing `PDF`, procurement `BOM` with supplier links, and clean `model.py` source bundle.
 
 ---
 
@@ -74,4 +76,4 @@ When continuing an existing project ("〇〇の続き" / "continue X"), run:
 ### 4. Pre-Production Hand-Off Check
 Before the user sends files to a printer, laser cutter, or external supplier (meviy / JLCCNC / JLC3DP / SendCutSend):
 - Warn clearly if any critical fit parameter still has `"status": "initial"` or `"provisional"` instead of `"measured"`, verified `"supplier"`, or `"standard"`.
-- Run `<python> scripts/export_pkg.py "<project-dir>" vNN` to verify unit scale (`mm`), closed 2D contours, sheet-metal flat-pattern validity, and generate supplier/slicer 3-step quickstart notes.
+- Run `<python> scripts/export_pkg.py "<project-dir>" vNN [--tier free|pro]` to verify unit scale (`mm`), closed 2D contours, sheet-metal flat-pattern validity, package the requested extension tier (`free`: `STL`/`3MF`/`SVG`; `pro`: `STEP`/`DXF`/`PDF`/`model.py` + procurement `BOM`), and generate supplier/slicer 3-step quickstart notes.
