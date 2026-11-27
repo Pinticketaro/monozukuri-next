@@ -9,7 +9,7 @@ This reference defines the upstream engineering synthesis workflow (Left Wing of
 | Tier | Trigger Criteria | Upstream Requirement | Gate Behavior |
 |---|---|---|---|
 | **Tier 1** | Single static part, no fasteners/mating parts, no electronics | Minimal datum & process DFM check | Direct build → `0 blockers` → present `v01` |
-| **Tier 2** | Multi-part static assembly, bolted/tabbed enclosure, PCB housing, bent sheet-metal chassis, or multi-setup CNC bracket | Full `design/spec_vNN.json` (L1–L5) authored internally | Internal self-repair loop until `0 blockers` → present `v01` |
+| **Tier 2** | Multi-part static assembly, bolted/tabbed enclosure, PCB housing, bent sheet-metal chassis, or multi-setup CNC bracket | Full `design/spec_vNN.json` (L1–L5) authored internally | Auto-repair implementation bugs; consult user with sections on design trade-offs → `0 blockers` → present `v01` |
 | **Tier 3** | Moving mechanism (`RevoluteJoint` / `LinearJoint`), motor/actuator, bearings, gears, cams, springs, gravity tracks, or sensors | Full `design/spec_vNN.json` (L1–L5) + **Stage 0 Concept Gate** | Present concise Concept & Architecture Brief + max 4 questions → user confirms → build `v01` |
 
 ---
@@ -32,7 +32,7 @@ Every rigid body in 3D has **6 Degrees of Freedom**: $(T_x, T_y, T_z, R_x, R_y, 
 1. **Static Parts (Exact 6-DOF Constraint)**:
    - Every stationary part (including PCBs, bezels, clamps, covers) must have all 6 DOFs constrained relative to the primary frame datum.
    - **No Underconstraint**: Unlocated PCBs or panels that can slide $\pm X/Y$ fail `K4`; disconnected parts fail `K9-graph`.
-   - **No Brittle Overconstraint**: Never press-fit brittle laser-cut acrylic (`fab-requirements`). Absorb sheet-thickness tolerances via clearance holes + fasteners, slots, or compliant foam gaskets compressed against hard boss stops.
+   - **No Brittle Overconstraint**: Never press-fit brittle laser-cut acrylic (`dfm-rules.md`). Absorb sheet-thickness tolerances via clearance holes + fasteners, slots, or compliant foam gaskets compressed against hard boss stops.
 2. **Moving Joints & Kutzbach-Grübler Mobility**:
    - Declare joint type (`Revolute`, `Linear`, `Cylindrical`) and motion bounds `[min, max]`.
    - **Locating vs. Non-Locating Bearing Rule**: When supporting one shaft on two coaxial bearings across printed/laser/bent frames, designate **one bearing as `locating`** (axially captured by shoulders/retainers) and **the second as `non_locating` (`floating`)** (axial slide clearance in housing or on journal) so frame tolerance stack-ups never bind the bearings.

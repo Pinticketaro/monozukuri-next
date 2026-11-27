@@ -62,7 +62,7 @@ Prefer Algebra mode (`Part() + Box(...) - Cylinder(...)`) over deeply nested `wi
 - **Topological Fillets & Chamfers**:
   - Apply fillets and chamfers **last**, after structural booleans and paired interface cuts.
   - Filter edges deterministically (`part.edges().filter_by(Axis.Z)` or `part.faces().sort_by(Axis.Z).first.edges()`) rather than fragile index slicing (`edges()[7]`).
-  - For FDM bed-contact faces, add a `0.4–0.8 mm × 45°` chamfer on the bottom outer perimeter to suppress elephant's foot (`fab-requirements`).
+  - For FDM bed-contact faces, add a `0.4–0.8 mm × 45°` chamfer on the bottom outer perimeter to suppress elephant's foot (`dfm-rules.md`).
   - For CNC pockets, fillet all vertical internal corners to `radius >= P.cnc_min_tool_r` (e.g., `1.6 mm` for a $\phi 3\text{ mm}$ endmill so tool engagement stays smooth without $90^\circ$ dwell chatter).
 
 ---

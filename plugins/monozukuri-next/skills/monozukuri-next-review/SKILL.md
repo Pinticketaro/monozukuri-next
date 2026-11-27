@@ -10,7 +10,8 @@ description: >
   one-click STEP/3MF/DXF/SVG manufacturing package download) and drives iterative version updates.
 license: MIT
 compatibility: >
-  macOS, Linux, Windows (PowerShell, Git Bash, WSL). Requires ~/.monozukuri-next/venv.
+  Local Coding Agents (Claude Code, Antigravity, Codex) on macOS, Linux, and Windows (PowerShell, Git Bash, WSL2),
+  including SSH / Dev Container environments (supports port-forwarding and 2D PNG fallback). Requires ~/.monozukuri-next/venv.
 metadata:
   version: "0.1.0"
   phase: "Phase 1 (Spec Review — scripts implemented in Phase 3)"
@@ -18,10 +19,10 @@ metadata:
 
 # Interactive Review, Iteration & Manufacturing Export (`monozukuri-next-review`)
 
-Manages the local review server (`serve_review.py`), reads viewer feedback (`review/feedback_local.json`), iterates new versions (`v02`, `v03a`/`v03b` branches), and packages verified production files.
+Manages the local review server (`serve_review.py`), reads viewer feedback (`review/feedback_local.json`), iterates new versions (`v02`, `v03a`/`v03b` branches), and packages verified production files alongside readable code and design rationale.
 
 ## Language & Safety Rules
-- Converse in the user's language (`ja` or `en`); keep all file paths and JSON keys in canonical English.
+- Converse in the user's language (`ja` or `en`) using a concise, practical engineering tone; keep all file paths and JSON keys in canonical English.
 - For Japanese output, strictly follow `../monozukuri-next-design/references/ai-words-ja.md`.
 - Enforce `../monozukuri-next-design/references/safety-and-ethics.md` on every requested modification.
 
@@ -55,9 +56,11 @@ When continuing an existing project ("〇〇の続き" / "continue X"), run:
 
 ### 2. Start or Stop the Local Review Server
 ```bash
-<python> scripts/serve_review.py "<project-dir>"          # Starts background HTTP server & prints 127.0.0.1 URL
-<python> scripts/serve_review.py "<project-dir>" --stop   # Stops running server for this project
+<python> scripts/serve_review.py "<project-dir>" [--host 127.0.0.1] [--port <port>]
+<python> scripts/serve_review.py "<project-dir>" --stop
 ```
+- **SSH / Dev Container / WSL2**: Bind `--host 127.0.0.1` with a fixed `--port` for editor/SSH port forwarding (or `--host 0.0.0.0` only on an explicit trusted container network).
+- **Headless / No-Browser Fallback**: If the user cannot open a local browser, present `out/vNN/views/preview.png`, key `section_*.png`, and `checks_report.json` findings directly in chat.
 - Never re-ask in chat any question that the user has already answered in `review/feedback_local.json`.
 
 ### 3. Apply Feedback & Create the Next Version (`vNN`)
@@ -66,9 +69,9 @@ When continuing an existing project ("〇〇の続き" / "continue X"), run:
 3. Update `design/spec_v02.json` and `model.py` if topology, joints, or interfaces changed; keep `out/v01/` untouched (plus `out/vNN/model_snapshot.py` is archived automatically by `build_version.py`).
 4. Author `out/v02/manifest.json` (`stage`, `summary`, `changes`, `questions`) in the user's display language.
 5. Run `<python> ../monozukuri-next-design/scripts/build_version.py "<project-dir>" v02`.
-6. Verify `0 blockers` in `out/v02/checks_report.json` (self-repairing any regression introduced by the edit!), inspect `compare.png` once, record rationale in `docs/decisions.md`, and mark addressed feedback items resolved.
+6. Resolve any `checks_report.json` findings following the pair-engineering rule (auto-repair implementation bugs; consult user with cross-section evidence on design trade-offs), inspect `compare.png` once, record rationale in `docs/decisions.md`, and mark addressed feedback items resolved.
 
 ### 4. Pre-Production Hand-Off Check
-Before the user sends files to a printer, laser cutter, or external supplier (meviy / JLCCNC / SendCutSend):
-- Warn clearly if any critical fit parameter still has `"status": "initial"` or `"provisional"` instead of `"measured"` or verified `"supplier"`.
+Before the user sends files to a printer, laser cutter, or external supplier (meviy / JLCCNC / JLC3DP / SendCutSend):
+- Warn clearly if any critical fit parameter still has `"status": "initial"` or `"provisional"` instead of `"measured"`, verified `"supplier"`, or `"standard"`.
 - Run `<python> scripts/export_pkg.py "<project-dir>" vNN` to verify unit scale (`mm`), closed 2D contours, sheet-metal flat-pattern validity, and generate supplier/slicer 3-step quickstart notes.

@@ -1,22 +1,33 @@
 # monozukuri-next (Provisional Name)
 
-Systematic mechanical & mechatronic design plugin powered by **build123d** and classical engineering design methodology (VDI 2221 / VDI 2206 V-Model, Axiomatic Design, Exact Constraint Design, Datum Flow Chains, and multi-process DFMA).
+Systematic mechanical & mechatronic engineering tool powered by **build123d** and classical design methodology (VDI 2221 / VDI 2206 V-Model, Axiomatic Design, Exact Constraint Design, Datum Flow Chains, and multi-process DFMA) for software developers and hardware makers.
 
-> **Current Status**: v0.1.0-draft — Agent Skills architecture ready; implementation tracked in the workspace `roadmap/`.
+> **Current Status**: v0.1.0-draft — Agent Skills architecture and MVV/system requirements defined; script implementation tracked in the development roadmap.
 
-## Architecture Overview
+## Philosophy: Pair Mechanical Engineering & Open Deliverables
 
-- **Canonical English Core + Bilingual Display (`en` / `ja`)**: File paths, JSON keys, CAD identifiers, and skill instructions are unified in English for token efficiency and cross-OS stability; user conversations, review pages, and generated documentation adapt seamlessly to English or Japanese.
-- **Production-Ready Multi-Process CAD (`build123d`)**: Supports FDM / SLA / SLS 3D printing, 2D laser/router cutting (kerf-compensated SVG/DXF), 3-axis CNC machining & turning (AP214 STEP + B-rep DFM checks), sheet metal bending (3D STEP + K-factor flat pattern DXF), COTS mechanical components, and PCB/connector mechanical integration.
-- **Closed-Loop Automated Verification (`K0`–`K12`)**: Blocker defects (static/dynamic collisions, spinning unkeyed shafts, floating parts, unreachable external I/O ports, non-watertight solids, build-volume overflows, impossible CNC internal corners or sheet-metal bends) are automatically repaired before a version is presented.
-- **Interoperable with `monozukuri` v0.x**: Runs in an isolated Python 3.12 virtual environment (`~/.monozukuri-next/venv`), shares personal machine/material/part measurements (`~/.monozukuri/shelf/`), and can audit existing `monozukuri` projects via `monozukuri-next-audit`.
+- **Target User**: Software engineers, electronics hobbyists, and makers comfortable with Coding Agents and code, who want to design and manufacture reliable enclosures, brackets, sheet-metal parts, CNC parts, and moving mechanisms without prior formal mechanical engineering training.
+- **Pair Design (Not a Black-Box Generator)**: Implementation bugs (non-watertight solids, missing boolean cuts, stale parameter references) are auto-repaired in the background, while engineering decisions (drive-lock style, bearing pair roles, collision-avoiding dimension/split trade-offs) are surfaced with automated cross-sections and structured options so the developer learns and decides.
+- **Open, Maintainable Deliverables**: Every project outputs production-ready manufacturing files (`STEP`, `DXF`, `3MF`, `SVG`) alongside clean, human-readable `build123d` code (`model.py`) and documented engineering rationale (`docs/decisions.md`, `params/*.json` `basis`).
+- **Canonical English Core + Bilingual Display (`en` / `ja`)**: File paths, JSON keys, CAD identifiers, and skill instructions are unified in English for token efficiency and cross-OS stability; user conversations, review boards, and generated documentation adapt to English or Japanese.
+- **Hybrid & Full-Fabless Manufacturing**: Supports both hybrid workflows (local printer/laser/CNC coupon calibration with `status: "measured"`) and full-fabless workflows (100% online rapid manufacturing using supplier capability specs `status: "supplier"` and `JIS`/`ISO` standards `status: "standard"`).
+
+## System Requirements & Supported Environments
+
+- **Supported Clients**: Local Coding Agents only (**Claude Code**, **Antigravity**, **Codex**), including remote/headless workflows over **SSH**, **WSL2**, or **Dev Containers**. Web-only chat containers and browser-sandboxed runtimes are out of scope.
+- **Operating Systems**:
+  - **macOS** (`arm64` / `x86_64`)
+  - **Windows 10/11** (PowerShell, Git Bash, or WSL2; Windows ARM64 runs `cadquery-ocp` via `x86_64` Python 3.12 under emulation)
+  - **Linux** (`x86_64` / `arm64`, e.g., Ubuntu 22.04+)
+- **Prerequisites**: Git, a modern browser on the host machine (for the local review board), internet access during initial setup, and **~2.0 GB free disk space**.
+- **Zero Node.js Requirement**: Frontend assets (Three.js, etc.) are bundled directly and served via Python's standard HTTP server. `monozukuri-next-setup` automatically provisions `uv` and an isolated Python 3.12 runtime at `~/.monozukuri-next/venv`, plus an English-canonical personal library at `~/.monozukuri-next/library/` (`machines/`, `materials/`, `parts/`, `suppliers/`).
 
 ## Included Skills (`plugins/monozukuri-next/skills/`)
 
-1. **`monozukuri-next-setup`** — Isolated `uv` + Python 3.12 environment provisioning (`build123d`, `manifold3d`, `trimesh`, `networkx`, `playwright`).
-2. **`monozukuri-next-design`** — V-Model mechanical design workflow, Tier 1–3 gating, top-down `build123d` modeling, test coupons, and manufacturing package export.
-3. **`monozukuri-next-review`** — Interactive local review page (exploded view, joint motion preview, `K0`–`K12` badges, auto-cross-sections, `EN/JA` toggle, feedback loop).
-4. **`monozukuri-next-audit`** — Standalone mechanical, kinematic, and multi-process B-rep DFM auditor for native and legacy `monozukuri` / external STEP+STL assemblies.
+1. **`monozukuri-next-setup`** — Isolated `uv` + Python 3.12 environment provisioning (`build123d`, `manifold3d`, `trimesh`, `shapely`, `networkx`, `scipy`, `playwright`) and `~/.monozukuri-next/library/` initialization.
+2. **`monozukuri-next-design`** — V-Model mechanical design workflow, Tier 1–3 gating, top-down `build123d` modeling, physical coupons, and multi-process manufacturing package export.
+3. **`monozukuri-next-review`** — Interactive local review board (3D GLB with per-part toggles, exploded-view and joint-motion sliders, `K0`–`K12` badges with auto-sections, `EN/JA` toggle, port-forward support for SSH/WSL2/Dev Containers, and manufacturing ZIP export).
+4. **`monozukuri-next-audit`** — Standalone mechanical, kinematic, and multi-process B-rep DFM auditor (`K0`–`K12`) for native `monozukuri-next` projects and standard `STEP` / `STL` / `DXF` assemblies (with optional `audit_manifest.json`).
 
 ## License
 

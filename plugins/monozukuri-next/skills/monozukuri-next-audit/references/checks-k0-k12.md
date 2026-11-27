@@ -2,7 +2,7 @@
 
 All check scripts are **deterministic, fact-only measurement engines**: they compute exact geometric quantities (volumes, distances, angles, radii, graph components) and emit `checks_report.json`. Rule evaluation maps facts against project `fab` values or cited supplier/standard limits into three severities:
 
-- **`blocker`**: Physically invalid, un-assemblable, non-functional, or unmanufacturable. In `monozukuri-next-design`, AI MUST self-repair all blockers to `0` before releasing a version (escalating to user choice only on coupled trade-offs).
+- **`blocker`**: Physically invalid, un-assemblable, non-functional, or unmanufacturable. In `monozukuri-next-design`, `0 blockers` is required before releasing a version: AI auto-repairs implementation bugs in the background and consults the user with auto-section evidence and options on structural/kinematic/DFM design decisions.
 - **`advisory`**: Manufacturable/functional with risk or tight margin (e.g., support needed on non-critical face, tight wrench swing). Shown on the review board with auto-cross-section.
 - **`unverified`**: Required input metadata or B-rep geometry unavailable (e.g., auditing raw STL without STEP for CNC radius analysis). Never report `pass` when `unverified`.
 
