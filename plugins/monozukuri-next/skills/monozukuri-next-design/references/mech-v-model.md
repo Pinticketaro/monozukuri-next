@@ -82,6 +82,19 @@ To guarantee Correct-by-Construction mechanics instead of guessing numbers and f
 | `fastener_beam` (`size_fastener_and_beam`) | L4 / L5 | Selects real JIS standard screw lengths (`M3x8, 10, 12...`), JIS tap drills, and counterbores from stack thickness; computes cantilever beam stress $\sigma = M/Z$ & deflection $\delta$ (with FDM Z-anisotropy) for bracket/snap-hook thickness | Non-standard screw lengths, snapping hooks, flexing motor brackets |
 | `shop_limits` (`resolve_shop_limits`) | L5 | Resolves supplier-specific K-factor, min inner bend radius, min flange, punch-safe max flange height ratio, and min CNC internal corner radius into `params` root nodes | Post-modeling shop DFM rejection on meviy / JLCCNC / SendCutSend |
 
+### 3.2 Modular Executable Theory Cards (`mnx_core.theory` / `scripts/library.py theory`)
+
+While `mnx_synth` handles tightly coupled multi-parameter solvers (e.g., 6-DOF rank checks, discrete GT2 belt sizing against catalog pulleys), modular engineering equations and lookup tables (O-ring glands, protective vent holes, EMC aperture limits, elastomer compression, snap-fit strain, packaging cushions, or user-supplied datasheets) use **Executable Theory Cards** stored as Markdown with machine-verified formulas, tables, and worked examples (`scripts/library.py theory`):
+
+| Subcommand | Role | Deterministic Guardrails |
+|---|---|---|
+| `inspect <pdf_or_image>` | Extracts PDF TOC/headings and keyword/unit match pages via `pypdf` | Slices only the relevant 2–5 pages so LLM extraction avoids context bloat |
+| `validate <card.md>` | Validates frontmatter (`id`, `domain`, `topics`, `processes`, `source` with page/table, `provenance`, `units`), variable bounds, safe AST expressions, and runs `test_cases` | Mechanically blocks registration unless every formula/lookup output matches the source's worked examples or table reference values |
+| `register <card.md>` | Registers validated cards and rebuilds `index.json` | Rejects ID collisions, missing sources, or unverified `test_cases` |
+| `search` / `eval` | Searches cards on demand by topic/process and runs `<card_id> --inputs '{...}'` | Executes user-added and built-in formulas with the same safe AST evaluator as the parameter DAG (zero LLM mental math) |
+
+- **3-Tier Resolution Precedence**: `1. User library (~/.monozukuri-next/library/theory/)` (highest priority override) → `2. Bundled public fact cards` (non-copyrightable physical laws and standard reference facts only) → `3. Dev-workspace research (research/mech_theory/, dev only)`.
+
 ---
 
 ## 4. Schema for `design/spec_vNN.json`

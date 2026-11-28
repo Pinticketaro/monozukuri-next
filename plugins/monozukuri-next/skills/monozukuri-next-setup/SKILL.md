@@ -29,12 +29,12 @@ Provisions and verifies the isolated runtime (`~/.monozukuri-next/venv`) and can
 ## Isolated Paths
 - **Virtual environment**: `~/.monozukuri-next/venv` (Python 3.12 managed via `uv`).
 - **Environment record**: `~/.cache/monozukuri-next/env.json` (`python`, `python_posix`, `ocp_version`, `build123d_version`, `chromium_ok`, `library_dir`).
-- **Independent personal library**: `~/.monozukuri-next/library/` (`machines/`, `materials/`, `parts/`, `suppliers/` in canonical English JSON schemas, plus `theory/` for user-authored structured engineering formulas and domain standards).
+- **Independent personal library**: `~/.monozukuri-next/library/` (`machines/`, `materials/`, `parts/`, `suppliers/` in canonical English JSON schemas, plus `theory/` for user-authored Executable Theory Cards validated with worked-example `test_cases`).
 
 ## Required Stack & Host Prerequisites
 - **Host prerequisites**: Git, a modern browser on the host machine (for the local review UI), initial network access, and ~2.0 GB free disk space. **Node.js is not required.**
 1. **Python 3.12** (provisioned via `uv`; `x86_64` or `arm64` on macOS/Linux; `x86_64` under emulation on Windows ARM64 if ARM64 wheels for `cadquery-ocp` are unavailable).
-2. **CAD & Geometry Kernel**: `build123d`, `manifold3d`, `trimesh`, `shapely`, `networkx`, `numpy`, `scipy`.
+2. **CAD, Geometry & Theory Inspection Kernel**: `build123d`, `manifold3d`, `trimesh`, `shapely`, `networkx`, `numpy`, `scipy`, `pypdf` (lightweight pure-Python PDF TOC and page slicer for `library.py theory inspect`).
 3. **Headless Visualization & Review UI**: `playwright` + Chromium browser binary, bundled `three.min.js` + `GLTFLoader.js`, and a CJK-capable sans-serif font for cross-section dimension annotations.
 
 ## Procedure

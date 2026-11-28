@@ -51,7 +51,7 @@ Designs production-ready parts, multi-part enclosures, and moving mechanisms in 
 ### Step 1: Classify Complexity Tier & Gather Missing Inputs
 1. Follow the **3-Tier Part Sourcing Order**:
    1. **Built-in Standard Catalog (`mnx_core.catalog`)**: Use bundled offline `JIS`/`ISO` fasteners, bearings (`608ZZ`, etc.), shafts, `2020`/`2040` extrusions, `GT2` pulleys, common actuators (`NEMA17`, `28BYJ-48`, `SG90`), and standard I/O openings first.
-   2. **User Personal Library (`~/.monozukuri-next/library/`)**: Inspect via `<python> scripts/library.py list` for user-measured machines, materials, supplier profiles (MISUMI meviy, JLCCNC, JLC3DP, SendCutSend), custom COTS parts, and `theory/` (user-authored engineering formulas, domain design notes & company standards indexed by topic — load relevant notes on demand during synthesis/design).
+   2. **User Personal Library (`~/.monozukuri-next/library/`)**: Inspect via `<python> scripts/library.py list` for user-measured machines, materials, supplier profiles (MISUMI meviy, JLCCNC, JLC3DP, SendCutSend), custom COTS parts, and `theory/` (Executable Theory Cards authored from user handbooks, datasheets, or company standards via `library.py theory inspect -> validate -> register` and queried on demand via `search` / `eval`).
    3. **Project Imported STEP**: Import KiCad PCB `.step` or custom external STEP components.
 2. Classify the request into one Complexity Tier:
    - **Tier 1 (Single Static Part)**: 1 manufactured part, no moving joints, no PCB/COTS subassembly.
@@ -62,8 +62,8 @@ Designs production-ready parts, multi-part enclosures, and moving mechanisms in 
    - **Mating COTS parts / PCB STEP / payload dimensions**: Offer library parts first; otherwise propose standard sizes or ask for datasheet/KiCad `STEP`, marking unverified dimensions `"status": "provisional"`.
    - **Material & workspace folder**.
 
-### Step 2: Upstream Synthesis & Engineering Gate (`mnx_synth` Before CAD)
-Never rely on LLM mental math for motor sizing, GT2 belt center distances, bearing spans, worst-case tolerance stack-ups, standard screw lengths, or supplier limits. Before writing `model.py`, run the deterministic pre-CAD solvers via `<python> scripts/synthesize.py <drive|mechanism|tolerance|fastener_beam|shop_limits>` (see `references/mech-v-model.md` §3) to lock physical parameters (`"status": "calculated"` / `"standard"` / `"supplier"`):
+### Step 2: Upstream Synthesis & Engineering Gate (`mnx_synth` & `theory` Before CAD)
+Never rely on LLM mental math for motor sizing, GT2 belt center distances, bearing spans, worst-case tolerance stack-ups, standard screw lengths, supplier limits, or domain formulas/tables. Before writing `model.py`, run the deterministic pre-CAD solvers via `<python> scripts/synthesize.py <drive|mechanism|tolerance|fastener_beam|shop_limits>` — and for modular domain equations or lookup tables (O-ring glands, vent apertures, snap-fit strain, EMC slot limits, thermal paths, or user-added company standards), query and execute validated cards via `<python> scripts/library.py theory search` and `library.py theory eval <card_id> --inputs '{...}'` (see `references/mech-v-model.md` §3) — to lock physical parameters (`"status": "calculated"` / `"standard"` / `"supplier"`):
 
 - **Tier 1**: Run `shop_limits` and `fastener_beam` (when mounting/cantilever loads exist), then proceed to Step 3.
 - **Tier 2**: Read `references/mech-v-model.md`, run `synthesize.py` (`shop_limits`, `fastener_beam`, `tolerance`), and construct `design/spec_v01.json` internally (L1–L5: external I/O keepouts, 6-DOF liaison graph, datum skeleton, DAG formulas, assembly sequence) without pausing unless a coupled design decision arises.
