@@ -22,7 +22,7 @@ Systematic mechanical & mechatronic engineering tool powered by **build123d** an
   - **Windows 10/11** (PowerShell, Git Bash, or WSL2; Windows ARM64 runs `cadquery-ocp` via `x86_64` Python 3.12 under emulation)
   - **Linux** (`x86_64` / `arm64`, e.g., Ubuntu 22.04+)
 - **Prerequisites**: Git, a modern browser on the host machine (for the local review board), internet access during initial setup, and **~2.0 GB free disk space**.
-- **Zero Node.js Requirement**: Frontend assets (Three.js, etc.) are bundled directly and served via Python's standard HTTP server. `monozukuri-next-setup` automatically provisions `uv` and an isolated Python 3.12 runtime at `~/.monozukuri-next/venv`, plus an English-canonical personal library at `~/.monozukuri-next/library/` (`machines/`, `materials/`, `parts/`, `suppliers/`).
+- **Zero Node.js Requirement**: Frontend assets (Three.js, etc.) are bundled directly and served via Python's standard HTTP server. `monozukuri-next-setup` automatically provisions `uv` and an isolated Python 3.12 runtime at `~/.monozukuri-next/venv`, plus an English-canonical personal library at `~/.monozukuri-next/library/` (`machines/`, `materials/`, `parts/`, `suppliers/`, `theory/`).
 
 ## Included Skills (`plugins/monozukuri-next/skills/`)
 

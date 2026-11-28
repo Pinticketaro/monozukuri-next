@@ -29,7 +29,7 @@ Provisions and verifies the isolated runtime (`~/.monozukuri-next/venv`) and can
 ## Isolated Paths
 - **Virtual environment**: `~/.monozukuri-next/venv` (Python 3.12 managed via `uv`).
 - **Environment record**: `~/.cache/monozukuri-next/env.json` (`python`, `python_posix`, `ocp_version`, `build123d_version`, `chromium_ok`, `library_dir`).
-- **Independent personal library**: `~/.monozukuri-next/library/` (`machines/`, `materials/`, `parts/`, `suppliers/`, stored strictly in canonical English JSON schemas).
+- **Independent personal library**: `~/.monozukuri-next/library/` (`machines/`, `materials/`, `parts/`, `suppliers/` in canonical English JSON schemas, plus `theory/` for user-authored structured engineering formulas and domain standards).
 
 ## Required Stack & Host Prerequisites
 - **Host prerequisites**: Git, a modern browser on the host machine (for the local review UI), initial network access, and ~2.0 GB free disk space. **Node.js is not required.**

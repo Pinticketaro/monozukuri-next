@@ -51,7 +51,7 @@ Designs production-ready parts, multi-part enclosures, and moving mechanisms in 
 ### Step 1: Classify Complexity Tier & Gather Missing Inputs
 1. Follow the **3-Tier Part Sourcing Order**:
    1. **Built-in Standard Catalog (`mnx_core.catalog`)**: Use bundled offline `JIS`/`ISO` fasteners, bearings (`608ZZ`, etc.), shafts, `2020`/`2040` extrusions, `GT2` pulleys, common actuators (`NEMA17`, `28BYJ-48`, `SG90`), and standard I/O openings first.
-   2. **User Personal Library (`~/.monozukuri-next/library/`)**: Inspect via `<python> scripts/library.py list` for user-measured machines, materials, supplier profiles (MISUMI meviy, JLCCNC, JLC3DP, SendCutSend), and custom COTS parts.
+   2. **User Personal Library (`~/.monozukuri-next/library/`)**: Inspect via `<python> scripts/library.py list` for user-measured machines, materials, supplier profiles (MISUMI meviy, JLCCNC, JLC3DP, SendCutSend), custom COTS parts, and `theory/` (user-authored engineering formulas, domain design notes & company standards indexed by topic — load relevant notes on demand during synthesis/design).
    3. **Project Imported STEP**: Import KiCad PCB `.step` or custom external STEP components.
 2. Classify the request into one Complexity Tier:
    - **Tier 1 (Single Static Part)**: 1 manufactured part, no moving joints, no PCB/COTS subassembly.

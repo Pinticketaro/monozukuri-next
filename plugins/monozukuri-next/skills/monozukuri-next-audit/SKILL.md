@@ -30,7 +30,7 @@ Performs a rigorous, evidence-based engineering audit (`K0`–`K12`) on any mech
 3. **Fact-Only Geometry Engine + Cited Rule Evaluation**:
    - Read `references/checks-k0-k12.md` and `../monozukuri-next-design/references/dfm-rules.md`.
    - Scripts measure pure geometric facts (intersection volume in $\text{mm}^3$, clearance in $\text{mm}$, rotational play in degrees, concave fillet radius in $\text{mm}$, bend-to-hole distance in $\text{mm}$, connected components).
-   - Compare facts against the project's measured `fab` values or cited supplier/standard rules (`JIS`, `ISO`, MISUMI meviy, JLCCNC, JLC3DP, SendCutSend, manufacturer datasheets). Mark anything lacking geometry or process context as `unverified` — never guess.
+   - Compare facts against the project's measured `fab` values, user custom standards in `~/.monozukuri-next/library/theory/`, or cited supplier/standard rules (`JIS`, `ISO`, MISUMI meviy, JLCCNC, JLC3DP, SendCutSend, manufacturer datasheets). Mark anything lacking geometry or process context as `unverified` — never guess.
 4. **Language Rule**: Report in the user's language (`ja` or `en`), obeying `../monozukuri-next-design/references/ai-words-ja.md` for Japanese.
 
 ---
