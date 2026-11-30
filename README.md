@@ -19,14 +19,14 @@ Systematic mechanical & mechatronic engineering tool powered by **build123d** an
 - **Supported Clients**: Local Coding Agents only (**Claude Code**, **Antigravity**, **Codex**), including remote/headless workflows over **SSH**, **WSL2**, or **Dev Containers**. Web-only chat containers and browser-sandboxed runtimes are out of scope.
 - **Operating Systems**:
   - **macOS** (`arm64` / `x86_64`)
-  - **Windows 10/11** (PowerShell, Git Bash, or WSL2; Windows ARM64 runs `cadquery-ocp` via `x86_64` Python 3.12 under emulation)
+  - **Windows 10/11** (PowerShell, Git Bash, or WSL2; Windows ARM64 runs `cadquery-ocp-novtk` via `x86_64` Python 3.13 under emulation)
   - **Linux** (`x86_64` / `arm64`, e.g., Ubuntu 22.04+)
-- **Prerequisites**: Git, a modern browser on the host machine (for the local review board), internet access during initial setup, and **~2.0 GB free disk space**.
-- **Zero Node.js Requirement**: Frontend assets (Three.js, etc.) are bundled directly and served via Python's standard HTTP server. `monozukuri-next-setup` automatically provisions `uv` and an isolated Python 3.12 runtime at `~/.monozukuri-next/venv`, plus an English-canonical personal library at `~/.monozukuri-next/library/` (`machines/`, `materials/`, `parts/`, `suppliers/`, `theory/`).
+- **Prerequisites**: Git, host Python 3.9+ or `uv` (to launch initial setup), a modern browser on the host machine (for the local review board), internet access during initial setup, and **~2.5 GB (`2.5 GiB`) free disk space**.
+- **Zero Node.js Requirement**: Frontend assets (`three@0.187.0` ESM modules) are bundled directly and served via Python's standard HTTP server. `monozukuri-next-setup` automatically provisions `uv`, an isolated Python 3.13 runtime at `~/.monozukuri-next/venv`, isolated Playwright Chromium at `~/.monozukuri-next/browsers`, and an English-canonical personal library at `~/.monozukuri-next/library/` (`machines/`, `materials/`, `parts/`, `suppliers/`, `theory/`).
 
 ## Included Skills (`plugins/monozukuri-next/skills/`)
 
-1. **`monozukuri-next-setup`** — Isolated `uv` + Python 3.12 environment provisioning (`build123d`, `manifold3d`, `trimesh`, `shapely`, `networkx`, `scipy`, `playwright`) and `~/.monozukuri-next/library/` initialization.
+1. **`monozukuri-next-setup`** — Isolated `uv` + Python 3.13 environment provisioning (pinned `build123d`, `manifold3d`, `trimesh`, `shapely`, `networkx`, `scipy`, `pypdf`, `playwright`, `ezdxf`, `lxml`) and `~/.monozukuri-next/library/` initialization.
 2. **`monozukuri-next-design`** — Pre-CAD engineering synthesis (`mnx_synth`), V-Model workflow, Tier 1–3 gating, top-down `build123d` modeling, physical coupons, and multi-process manufacturing package export.
 3. **`monozukuri-next-review`** — Interactive local review board (3D GLB with per-part toggles, exploded-view and joint-motion sliders, `K0`–`K12` badges with auto-sections, `EN/JA` toggle, port-forward support for SSH/WSL2/Dev Containers, and manufacturing ZIP export).
 4. **`monozukuri-next-audit`** — Standalone mechanical, kinematic, and multi-process B-rep DFM auditor (`K0`–`K12`) for native `monozukuri-next` projects and standard `STEP` / `STL` / `DXF` assemblies (with optional `audit_manifest.json`).
