@@ -1,20 +1,25 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 
+import ast
 import copy
 import csv
+import importlib.util
 import io
 import json
 import math
 import os
 import shutil
+import struct
 import subprocess
 import sys
+import sysconfig
 import tempfile
 import time
 import unittest
+import zlib
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Sequence, Tuple
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PLUGIN_PYTHON_DIR = REPO_ROOT / "plugins" / "monozukuri-next" / "python"
@@ -23,8 +28,11 @@ LIBRARY_SCRIPT = REPO_ROOT / "plugins" / "monozukuri-next" / "skills" / "monozuk
 # 理由: 単体テストから mnx_core を直接読み込むため（プラグインはインストールせずに使う）
 if str(PLUGIN_PYTHON_DIR) not in sys.path:
     sys.path.insert(0, str(PLUGIN_PYTHON_DIR))
+# 理由: TC28 で test_manifests.py のコメント規約と AI ワードの検査を使い回すため（tests.test_params_dag_library と指定して動かす場合も読めるようにする）
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.append(str(Path(__file__).resolve().parent))
 
-from mnx_core import env_setup, library_store
+from mnx_core import env_setup, library_store, theory
 from mnx_core.params_dag import (
     CheckFinding,
     ParamsCycleError,
@@ -47,6 +55,8 @@ from mnx_core.safe_expr import (
     extract_expr_refs,
     validate_tables,
 )
+
+import test_manifests as gate
 
 TOL = 1e-12
 
@@ -1662,6 +1672,1000 @@ class LibraryStoreTests(unittest.TestCase):
         with self.assertRaises(library_store.LibraryValidationError):
             library_store.record_coupon_measurements(self.library, missing_header, now=NOW)
         self.assertEqual(json.loads(path.read_text(encoding="utf-8")), stored)
+
+
+PLUGIN_ROOT = REPO_ROOT / "plugins" / "monozukuri-next"
+BUNDLED_THEORY_DIR = PLUGIN_ROOT / "assets" / "theory_bundled"
+BUNDLED_CARD_IDS = ("beam_cantilever_rect", "sheet_metal_bend_allowance")
+MNX_CORE_DIR = PLUGIN_PYTHON_DIR / "mnx_core"
+NEW_CORE_MODULES = ("safe_expr.py", "params_dag.py", "library_store.py", "theory.py")
+LEVER_INPUTS = '{"force": 10, "arm": 20}'
+ENCRYPT_PDF_SCRIPT = (
+    "import sys, pypdf\n"
+    "w = pypdf.PdfWriter(clone_from=sys.argv[1])\n"
+    "w.encrypt(user_password='', owner_password='owner', algorithm='RC4-128')\n"
+    "w.write(sys.argv[2])\n"
+)
+
+
+def _theory_spec(**overrides: object) -> Dict[str, object]:
+    spec: Dict[str, object] = {
+        "variables": {
+            "force": {"desc": "Force at the end of the lever", "unit": "N", "min": 0.0, "max": 1000.0},
+            "arm": {"desc": "Lever arm length", "unit": "mm", "min": 1.0, "max": 1000.0, "default": 20.0},
+        },
+        "formulas": {"moment": "force * arm"},
+        "outputs": {"moment": "N_mm"},
+        "test_cases": [
+            {
+                "name": "worked_example",
+                "source_ref": "p. 3, Example 1",
+                "inputs": {"force": 10.0, "arm": 20.0},
+                "expected": {"moment": 200.0},
+                "rel_tol": 0.001,
+            }
+        ],
+    }
+    spec.update(overrides)
+    return spec
+
+
+def _card_text(
+    card_id: str,
+    spec: Optional[Dict[str, object]] = None,
+    *,
+    domain: str = "strength_materials",
+    topics: Sequence[str] = ("lever", "moment"),
+    processes: Sequence[str] = ("all",),
+    title: str = "Lever moment",
+    source: str = "Test handbook, p. 3, Eq. 1",
+    body_before: str = "",
+) -> str:
+    front = [
+        "---",
+        f"id: {card_id}",
+        f"domain: {domain}",
+        f"title: {title}",
+        f"topics: {json.dumps(list(topics))}",
+        f"processes: {json.dumps(list(processes))}",
+        f"source: {source}",
+        "provenance: physics",
+        "units: SI-mm",
+        "---",
+    ]
+    block = json.dumps(_theory_spec() if spec is None else spec, indent=2)
+    return "\n".join(front) + f"\n\n# {title}\n\n{body_before}```json mnx-theory\n{block}\n```\n"
+
+
+def _write_text(directory: Path, name: str, text: str) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / name
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def _pdf_bytes(
+    pages: Sequence[Sequence[str]], *, outline: Sequence[Tuple[str, int]] = (), image_only: bool = False
+) -> bytes:
+    objs: List[bytes] = []
+
+    def add(body: bytes) -> int:
+        objs.append(body)
+        return len(objs)
+
+    def esc(text: str) -> bytes:
+        return text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)").encode("latin-1")
+
+    catalog = add(b"")
+    pages_obj = add(b"")
+    font = add(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
+    image = add(
+        b"<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray "
+        b"/BitsPerComponent 8 /Length 1 >>\nstream\n\xff\nendstream"
+    )
+    page_ids: List[int] = []
+    for lines in pages:
+        if image_only:
+            content = b"q 200 0 0 200 72 500 cm /Im1 Do Q"
+        else:
+            content = b"BT /F1 10 Tf 14 TL 50 750 Td\n" + b"".join(b"(" + esc(ln) + b") Tj T*\n" for ln in lines) + b"ET"
+        stream = add(b"<< /Length %d >>\nstream\n" % len(content) + content + b"\nendstream")
+        page_ids.append(add(
+            b"<< /Type /Page /Parent %d 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 %d 0 R >> "
+            b"/XObject << /Im1 %d 0 R >> >> /Contents %d 0 R >>" % (pages_obj, font, image, stream)
+        ))
+    kids = b" ".join(b"%d 0 R" % p for p in page_ids)
+    objs[pages_obj - 1] = b"<< /Type /Pages /Kids [%s] /Count %d >>" % (kids, len(page_ids))
+    cat = b"<< /Type /Catalog /Pages %d 0 R" % pages_obj
+    if outline:
+        root = add(b"")
+        items = [add(b"") for _ in outline]
+        for i, ((title, page_no), oid) in enumerate(zip(outline, items)):
+            body = b"<< /Title (%s) /Parent %d 0 R /Dest [%d 0 R /Fit]" % (esc(title), root, page_ids[page_no - 1])
+            if i > 0:
+                body += b" /Prev %d 0 R" % items[i - 1]
+            if i + 1 < len(items):
+                body += b" /Next %d 0 R" % items[i + 1]
+            objs[oid - 1] = body + b" >>"
+        objs[root - 1] = b"<< /Type /Outlines /First %d 0 R /Last %d 0 R /Count %d >>" % (
+            items[0], items[-1], len(items)
+        )
+        cat += b" /Outlines %d 0 R" % root
+    objs[catalog - 1] = cat + b" >>"
+    out = bytearray(b"%PDF-1.4\n")
+    offsets: List[int] = []
+    for number, body in enumerate(objs, start=1):
+        offsets.append(len(out))
+        out += b"%d 0 obj\n" % number + body + b"\nendobj\n"
+    xref = len(out)
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objs) + 1)
+    for off in offsets:
+        out += b"%010d 00000 n \n" % off
+    out += b"trailer\n<< /Size %d /Root %d 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objs) + 1, catalog, xref)
+    return bytes(out)
+
+
+def _png_bytes(width: int, height: int) -> bytes:
+    ihdr = b"IHDR" + struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + struct.pack(">I", 13) + ihdr + struct.pack(">I", zlib.crc32(ihdr))
+
+
+def _jpeg_bytes(width: int, height: int) -> bytes:
+    app0 = b"\xff\xe0" + struct.pack(">H", 16) + b"JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00"
+    sof0 = b"\xff\xc0" + struct.pack(">HBHHB", 11, 8, height, width, 1) + b"\x01\x11\x00"
+    return b"\xff\xd8" + app0 + sof0 + b"\xff\xd9"
+
+
+def _pypdf_python() -> Optional[str]:
+    if importlib.util.find_spec("pypdf") is not None:
+        return sys.executable
+    venv = Path.home() / ".monozukuri-next" / "venv"
+    for candidate in (os.environ.get("MNX_TEST_PYPDF_PYTHON", ""), str(venv / "bin" / "python"),
+                      str(venv / "Scripts" / "python.exe")):
+        if candidate and Path(candidate).is_file():
+            probe = subprocess.run([candidate, "-I", "-c", "import pypdf"], capture_output=True, timeout=60)
+            if probe.returncode == 0:
+                return candidate
+    return None
+
+
+def _is_stdlib(name: str) -> bool:
+    names = getattr(sys, "stdlib_module_names", None)
+    if names is not None:
+        return name in names
+    if name in sys.builtin_module_names:
+        return True
+    spec = importlib.util.find_spec(name)
+    if spec is None or spec.origin is None:
+        return False
+    origin = Path(spec.origin).resolve()
+    stdlib = Path(sysconfig.get_paths()["stdlib"]).resolve()
+    return stdlib in origin.parents and "site-packages" not in origin.parts
+
+
+def _imports(tree: ast.AST) -> List[Tuple[ast.stmt, bool]]:
+    found: List[Tuple[ast.stmt, bool]] = []
+
+    def visit(node: ast.AST, in_function: bool) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.Import, ast.ImportFrom)):
+                found.append((child, in_function))
+            visit(child, in_function or isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)))
+
+    visit(tree, False)
+    return found
+
+
+def _imported_roots(node: ast.stmt) -> List[str]:
+    if isinstance(node, ast.Import):
+        return [alias.name.split(".")[0] for alias in node.names]
+    assert isinstance(node, ast.ImportFrom)
+    if node.level:
+        return []
+    return [str(node.module).split(".")[0]]
+
+
+class TheoryCardTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self._tmp.name)
+        self.home = self.base / "home"
+        self.home.mkdir()
+        self.mnx_home = self.home / ".monozukuri-next"
+        self.library = self.mnx_home / "library"
+        self.user_dir = self.library / "theory"
+        self.dev_dir = self.base / "dev_theory"
+        self.cards = self.base / "cards"
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _cli(self, *args: str, extra_env: Optional[Dict[str, str]] = None,
+             python: Optional[str] = None) -> subprocess.CompletedProcess:
+        drop = ("PYTHONPATH", "MNX_HOME", "MNX_CACHE_DIR", "MNX_UV_BIN", theory.DEV_THEORY_ENV)
+        env = {k: v for k, v in os.environ.items() if k not in drop}
+        env.update({"HOME": str(self.home), "MNX_HOME": str(self.mnx_home), theory.DEV_THEORY_ENV: ""})
+        env.update(extra_env or {})
+        return subprocess.run([python or sys.executable, str(LIBRARY_SCRIPT), *args], capture_output=True,
+                              text=True, env=env, timeout=120)
+
+    def _json(self, *args: str, code: int = 0, **kwargs: object) -> Dict[str, object]:
+        res = self._cli(*args, "--json", **kwargs)
+        self.assertEqual(res.returncode, code, res.stderr + res.stdout)
+        out = json.loads(res.stdout)
+        self.assertEqual(out["ok"], code == 0)
+        return out
+
+    def _card(self, card_id: str, spec: Optional[Dict[str, object]] = None, **kwargs: object) -> Path:
+        return _write_text(self.cards, f"{card_id}.md", _card_text(card_id, spec, **kwargs))
+
+    def _layers(self, dev: Optional[str] = None) -> List[theory.TheoryLayer]:
+        return theory.resolve_theory_layers(self.library, PLUGIN_ROOT, dev_theory_dir=dev, environ={},
+                                            home_dir=self.home)
+
+    def test_tc20_bundled_cards_and_deterministic_index(self) -> None:
+        for card_id in BUNDLED_CARD_IDS:
+            path = BUNDLED_THEORY_DIR / f"{card_id}.md"
+            check = theory.validate_theory_card(path)
+            self.assertEqual(check.errors, (), card_id)
+            self.assertTrue(check.valid)
+            self.assertGreaterEqual(len(check.cases), 2)
+            self.assertTrue(all(case["passed"] for case in check.cases), check.cases)
+            self.assertTrue(path.read_text(encoding="utf-8").isascii(), f"{card_id} must be Canonical English")
+        index, invalid = theory.build_theory_index(BUNDLED_THEORY_DIR)
+        self.assertEqual(invalid, [])
+        on_disk = (BUNDLED_THEORY_DIR / "index.json").read_bytes()
+        self.assertEqual(theory.render_index(index).encode("utf-8"), on_disk)
+        self.assertNotIn(b"\r", on_disk)
+        self.assertEqual(sorted(index), ["cards", "schema_version"])
+        cards = index["cards"]
+        assert isinstance(cards, list)
+        self.assertEqual([c["id"] for c in cards], list(BUNDLED_CARD_IDS))
+        for entry in cards:
+            self.assertFalse({"generated_at", "updated_at", "mtime"} & set(entry))
+        crlf = self.base / "crlf"
+        crlf.mkdir()
+        for card_id in BUNDLED_CARD_IDS:
+            text = (BUNDLED_THEORY_DIR / f"{card_id}.md").read_text(encoding="utf-8")
+            (crlf / f"{card_id}.md").write_bytes(("﻿" + text.replace("\n", "\r\n")).encode("utf-8"))
+        self.assertEqual(theory.build_theory_index(crlf)[0], index)
+
+        bend = theory.resolve_card(self._layers(), "sheet_metal_bend_allowance").card
+        out = theory.evaluate_card(bend, {"thickness": 4, "inner_radius": 8, "k_factor": 0.5, "bend_angle": 90,
+                                          "flange_a_outer": 40, "flange_b_outer": 40})
+        self.assertAlmostEqual(out.outputs["bend_allowance"], 5 * math.pi, places=9)
+        self.assertAlmostEqual(out.outputs["outside_setback"], 12.0, places=9)
+        self.assertAlmostEqual(out.outputs["flat_length"], 80 - (24 - 5 * math.pi), places=9)
+
+    def test_tc21_validate_blocks_loose_tolerance_unrun_tables_and_dead_formulas(self) -> None:
+        case = _theory_spec()["test_cases"][0]
+        assert isinstance(case, dict)
+        strain_spec = _theory_spec(
+            formulas={"strain": "force / arm / 1000"},
+            outputs={"strain": "ratio"},
+            test_cases=[dict(case, inputs={"force": 1.0, "arm": 1.0}, expected={"strain": 0.001}, rel_tol=0.0,
+                             abs_tol=0.05)],
+        )
+        deflection_spec = _theory_spec(
+            formulas={"deflection": "force / arm"},
+            outputs={"deflection": "mm"},
+            test_cases=[dict(case, inputs={"force": 4.0, "arm": 100.0}, expected={"deflection": 0.04},
+                             rel_tol=0.05)],
+        )
+        bad_cards = {
+            "no_locator": (_card_text("no_locator", source="Test handbook, lever chapter"), "frontmatter.source"),
+            "no_cases": (_card_text("no_cases", _theory_spec(test_cases=[])), "at least 1 worked example"),
+            "loose_abs": (_card_text("loose_abs", strain_spec), "abs_tol: 0.05 is above the limit 2e-05"),
+            "loose_rel": (_card_text("loose_rel", deflection_spec), "rel_tol: 0.05 is above the limit 0.02"),
+            "wrong_factor": (_card_text("wrong_factor", _theory_spec(formulas={"moment": "2 * force * arm"})),
+                             "does not match the source value 200.0"),
+            "hidden_table": (_card_text("hidden_table", _theory_spec(
+                tables={"factor": {"kind": "linear_1d", "points": [[0, 1], [1000, 2]]}},
+                formulas={"moment": "force * arm * (interp('factor', force) if force > 500 else 1.0)"},
+            )), "tables.factor: no test case evaluates this table"),
+            "dead_formula": (_card_text("dead_formula", _theory_spec(
+                formulas={"moment": "force * arm", "spare": "force * 2"}
+            )), "formulas.spare: is not used by any output"),
+            "hidden_formula": (_card_text("hidden_formula", _theory_spec(
+                formulas={"moment": "force * arm * (boost if force > 500 else 1.0)", "boost": "1 + force / 1e4"}
+            )), "formulas.boost: no test case evaluates this formula"),
+        }
+        for card_id, (text, fragment) in bad_cards.items():
+            path = _write_text(self.cards, f"{card_id}.md", text)
+            with self.subTest(card=card_id):
+                check = theory.validate_theory_card(path)
+                self.assertFalse(check.valid)
+                self.assertTrue(any(fragment in e for e in check.errors), check.errors)
+                out = self._json("theory", "validate", str(path), code=1)
+                self.assertTrue(any(fragment in e for e in out["errors"]), out)
+                out = self._json("theory", "register", str(path), code=1)
+                self.assertTrue(any(fragment in e for e in out["errors"]), out)
+                self.assertFalse((self.user_dir / f"{card_id}.md").exists())
+        limit_ok = _theory_spec(
+            formulas={"strain": "force / arm / 1000"},
+            outputs={"strain": "ratio"},
+            test_cases=[dict(case, inputs={"force": 1.0, "arm": 1.0}, expected={"strain": 0.001}, rel_tol=0.0,
+                             abs_tol=2e-5)],
+        )
+        self.assertTrue(theory.check_card_text(_card_text("limit_ok", limit_ok), expected_id="limit_ok").valid)
+        zero_ok = _theory_spec(test_cases=[case, dict(case, name="zero", inputs={"force": 0.0},
+                                                      expected={"moment": 0.0}, rel_tol=0.0, abs_tol=1e-6)])
+        self.assertTrue(theory.check_card_text(_card_text("zero_ok", zero_ok), expected_id="zero_ok").valid)
+        zero_loose = _theory_spec(test_cases=[case, dict(case, name="zero", inputs={"force": 0.0},
+                                                         expected={"moment": 0.0}, rel_tol=0.0, abs_tol=2e-6)])
+        self.assertFalse(theory.check_card_text(_card_text("zero_loose", zero_loose), expected_id="zero_loose").valid)
+        taken = _theory_spec(
+            tables={"factor": {"kind": "linear_1d", "points": [[0, 1], [1000, 2]]}},
+            formulas={"moment": "force * arm * (interp('factor', force) if force > 500 else 1.0)"},
+            test_cases=[case, dict(case, name="high_force", inputs={"force": 600.0, "arm": 10.0},
+                                   expected={"moment": 9600.0})],
+        )
+        self.assertTrue(theory.check_card_text(_card_text("taken", taken), expected_id="taken").valid)
+
+    def test_tc22_register_overwrite_and_signature_conflicts(self) -> None:
+        fenced = (
+            "How a card block looks:\n\n"
+            "````markdown\n```json mnx-theory\n{\"variables\": {}}\n```\n````\n\n"
+            "```python\nprint('not the spec block')\n```\n\n"
+        )
+        lever = self._card("lever_moment", body_before=fenced)
+        self.dev_dir.mkdir()
+        out = self._json("theory", "register", str(lever))
+        self.assertEqual((out["layer"], out["id"], out["overwritten"]), ("user", "lever_moment", False))
+        out = self._json("theory", "register", str(lever), "--dest", "dev", "--dev-theory-dir", str(self.dev_dir))
+        self.assertEqual(out["layer"], "dev")
+        for directory in (self.user_dir, self.dev_dir):
+            self.assertEqual((directory / "lever_moment.md").read_bytes(), lever.read_bytes())
+            index, _ = theory.build_theory_index(directory)
+            self.assertEqual((directory / "index.json").read_text(encoding="utf-8"), theory.render_index(index))
+            self.assertEqual([c["id"] for c in index["cards"]], ["lever_moment"])
+
+        out = self._json("theory", "register", str(lever), code=1)
+        self.assertIn("--overwrite", out["error"])
+        out = self._json("theory", "register", str(lever), "--overwrite")
+        self.assertTrue(out["overwritten"])
+
+        twin = self._card("lever_moment_fdm", processes=("fdm",), title="Lever moment for FDM parts")
+        out = self._json("theory", "register", str(twin), code=1)
+        self.assertIn("lever_moment", out["error"])
+        self.assertFalse((self.user_dir / "lever_moment_fdm.md").exists())
+        out = self._json("theory", "register", str(twin), "--allow-parallel-topic")
+        self.assertEqual(out["parallel_topics"], ["lever_moment"])
+        other_topic = self._card("lever_moment_beam", topics=("lever", "beam"))
+        self.assertEqual(self._cli("theory", "register", str(other_topic)).returncode, 0)
+
+        self.assertTrue(theory.processes_overlap(["all"], ["fdm"]))
+        self.assertTrue(theory.processes_overlap(["laser"], ["all"]))
+        self.assertTrue(theory.processes_overlap(["fdm", "laser"], ["laser"]))
+        self.assertFalse(theory.processes_overlap(["fdm"], ["laser"]))
+        laser_dir = self.base / "laser_only"
+        laser_dir.mkdir()
+        laser_layer = theory.TheoryLayer("dev", laser_dir)
+        theory.register_card(self._card("lever_moment_laser", processes=("laser",)), laser_layer)
+        theory.register_card(twin, laser_layer)
+        index, _ = theory.build_theory_index(laser_dir)
+        self.assertEqual([c["id"] for c in index["cards"]], ["lever_moment_fdm", "lever_moment_laser"])
+        with self.assertRaises(theory.TheoryError):
+            theory.register_card(lever, theory.TheoryLayer("bundled", laser_dir))
+
+    def test_tc23_three_layer_resolution_and_disabling_layer_3(self) -> None:
+        bundled_text = (BUNDLED_THEORY_DIR / "beam_cantilever_rect.md").read_text(encoding="utf-8")
+        title = "title: Cantilever beam with a rectangular section and an end load (linear theory)"
+        self.assertIn(title, bundled_text)
+        _write_text(self.user_dir, "beam_cantilever_rect.md", bundled_text.replace(title, title + " - user copy"))
+        _write_text(self.dev_dir, "beam_cantilever_rect.md", bundled_text.replace(title, title + " - dev copy"))
+        _write_text(self.dev_dir, "dev_only_lever.md", _card_text("dev_only_lever"))
+        inputs = json.dumps({"tip_force": 10, "beam_length": 100, "section_width": 10, "section_height": 5,
+                             "elastic_modulus": 200000})
+        dev_env = {theory.DEV_THEORY_ENV: str(self.dev_dir)}
+        out = self._json("theory", "eval", "beam_cantilever_rect", "--inputs", inputs, extra_env=dev_env)
+        self.assertEqual((out["layer"], out["overrides_layers"], out["status"]), ("user", ["bundled", "dev"],
+                                                                                   "calculated"))
+        out = self._json("theory", "search", "--query", "cantilever", extra_env=dev_env)
+        self.assertEqual([(r["id"], r["layer"], r["overrides_layers"]) for r in out["results"]],
+                         [("beam_cantilever_rect", "user", ["bundled", "dev"])])
+        self.assertTrue(out["results"][0]["title"].endswith("user copy"))
+        out = self._json("show", "theory", "beam_cantilever_rect", extra_env=dev_env)
+        self.assertEqual(out["card"]["layer"], "user")
+        listed = self._json("list", "--kind", "theory", extra_env=dev_env)["theory"]
+        self.assertEqual(
+            [(c["id"], c["layer"], c["effective"]) for c in listed if c["id"] == "beam_cantilever_rect"],
+            [("beam_cantilever_rect", "user", True), ("beam_cantilever_rect", "bundled", False),
+             ("beam_cantilever_rect", "dev", False)],
+        )
+
+        self.assertEqual([r["id"] for r in self._json("theory", "search", "--topic", "lever",
+                                                      extra_env=dev_env)["results"]], ["dev_only_lever"])
+        for env, args in (({theory.DEV_THEORY_ENV: ""}, ()), (dev_env, ("--dev-theory-dir", ""))):
+            with self.subTest(env=env, args=args):
+                out = self._json("theory", "search", "--topic", "lever", *args, extra_env=env)
+                self.assertEqual(out["results"], [])
+                self.assertEqual([layer["layer"] for layer in out["layers"]], ["user", "bundled"])
+                self._json("theory", "eval", "dev_only_lever", "--inputs", LEVER_INPUTS, *args, extra_env=env,
+                           code=1)
+        out = self._json("theory", "eval", "dev_only_lever", "--inputs", LEVER_INPUTS, "--dev-theory-dir",
+                         str(self.dev_dir))
+        self.assertEqual((out["layer"], out["outputs"]["moment"]["value"]), ("dev", 200.0))
+
+        self.assertEqual([layer.name for layer in self._layers("")], ["user", "bundled"])
+        with self.assertRaises(theory.TheoryNotFoundError):
+            self._layers(str(self.base / "missing"))
+        with self.assertRaises(theory.TheoryError):
+            self._layers(str(BUNDLED_THEORY_DIR))
+        with self.assertRaises(theory.TheoryError):
+            self._layers("~/.monozukuri/theory")
+        auto = theory.resolve_dev_theory_dir(PLUGIN_ROOT, environ={}, home_dir=self.home)
+        workspace_dev = REPO_ROOT.parent / "research" / "mech_theory"
+        expected = workspace_dev.resolve() if REPO_ROOT.name == "repo" and workspace_dev.is_dir() else None
+        self.assertEqual(auto, expected)
+
+    def test_tc24_search_order_process_all_and_limit(self) -> None:
+        layer = theory.TheoryLayer("user", self.user_dir)
+        specs = {
+            "lever_all": dict(processes=("all",), title="Lever moment for any process"),
+            "lever_fdm": dict(processes=("fdm",), title="Lever moment"),
+            "lever_fdm_laser": dict(processes=("fdm", "laser"), topics=("lever", "cut_arm"), title="Lever"),
+            "lever_laser": dict(processes=("laser",), topics=("lever", "laser_arm"), title="Lever moment"),
+            "plate_fdm": dict(processes=("fdm",), topics=("plate",), title="Plate moment"),
+        }
+        for card_id, kwargs in specs.items():
+            theory.register_card(self._card(card_id, **kwargs), layer, allow_parallel_topic=True)
+        args = ("theory", "search", "--process", "fdm", "--topic", "lever", "--query", "lever moment")
+        full = self._json(*args, "--limit", "50")["results"]
+        self.assertEqual([r["id"] for r in full], ["lever_all", "lever_fdm", "lever_fdm_laser"])
+        scores = [r["score"] for r in full]
+        self.assertEqual(scores, sorted(scores, reverse=True))
+        self.assertEqual(scores[0], scores[1])
+        self.assertGreater(scores[1], scores[2])
+        first = self._json(*args, "--limit", "2")
+        self.assertEqual([r["id"] for r in first["results"]], ["lever_all", "lever_fdm"])
+        self.assertEqual(self._json(*args, "--limit", "2"), first)
+        self.assertEqual([r["id"] for r in self._json("theory", "search", "--process", "laser", "--topic",
+                                                      "lever")["results"]],
+                         ["lever_all", "lever_fdm_laser", "lever_laser"])
+        everything = self._json("theory", "search", "--process", "fdm")["results"]
+        self.assertIn("beam_cantilever_rect", [r["id"] for r in everything])
+        self.assertNotIn("sheet_metal_bend_allowance", [r["id"] for r in everything])
+        self.assertEqual([r["id"] for r in self._json("theory", "search", "--domain", "manufacturing_dfm")["results"]],
+                         ["sheet_metal_bend_allowance"])
+        self.assertEqual(self._json("theory", "search", "--query", "zzzz")["results"], [])
+        _write_text(self.user_dir, "broken_card.md", "no front matter\n")
+        out = self._json("theory", "search", "--query", "lever")
+        self.assertEqual([c["id"] for c in out["invalid_cards"]], ["broken_card"])
+        hits, _ = theory.search_cards(self._layers(), query="lever moment", limit=50)
+        tied = [h for h in hits if h.score == hits[0].score]
+        self.assertEqual([h.card.id for h in tied], sorted(h.card.id for h in tied))
+
+    def test_tc25_eval_blocks_unchecked_cards_unknown_inputs_and_out_of_range(self) -> None:
+        bend_inputs = json.dumps({"thickness": 2, "inner_radius": 2, "k_factor": 0.44, "bend_angle": 60,
+                                  "flange_a_outer": 40, "flange_b_outer": 40})
+        out = self._json("theory", "eval", "sheet_metal_bend_allowance", "--inputs", bend_inputs)
+        self.assertEqual((out["status"], out["warnings"], out["layer"]), ("calculated", [], "bundled"))
+        self.assertAlmostEqual(out["outputs"]["bend_allowance"]["value"], 3.01593, places=4)
+        self.assertEqual(out["outputs"]["bend_allowance"]["unit"], "mm")
+        self.assertEqual(out["outputs"]["flat_length"]["value"],
+                         out["inputs"]["flange_a_outer"]["value"] + out["inputs"]["flange_b_outer"]["value"]
+                         - out["outputs"]["bend_deduction"]["value"])
+
+        _write_text(self.user_dir, "lever_moment.md", _card_text("lever_moment"))
+        self.assertEqual(self._json("theory", "eval", "lever_moment", "--inputs", '{"force": 3}')["outputs"],
+                         {"moment": {"value": 60.0, "unit": "N_mm"}})
+        _write_text(self.user_dir, "lever_moment.md",
+                    _card_text("lever_moment", _theory_spec(formulas={"moment": "2 * force * arm"})))
+        out = self._json("theory", "eval", "lever_moment", "--inputs", LEVER_INPUTS, code=1)
+        self.assertTrue(any("does not match the source value" in e for e in out["errors"]), out)
+        _write_text(self.user_dir, "sheet_metal_bend_allowance.md",
+                    (BUNDLED_THEORY_DIR / "sheet_metal_bend_allowance.md").read_text(encoding="utf-8")
+                    .replace("\"rel_tol\": 0.0001", "\"rel_tol\": 0.5"))
+        self._json("theory", "eval", "sheet_metal_bend_allowance", "--inputs", bend_inputs, code=1)
+        (self.user_dir / "sheet_metal_bend_allowance.md").unlink()
+        _write_text(self.user_dir, "lever_moment.md", _card_text("lever_moment"))
+
+        rejected = [
+            ('{"force": 10, "arms": 20}', "inputs.arms: unknown input"),
+            ('{"arm": 20}', "inputs.force: is required"),
+            ('{"force": true}', "inputs.force: must be a finite number"),
+            ('{"force": 1e400}', "inputs.force: must be a finite number"),
+            ('{"force": 1001}', "outside the card's range"),
+            ('{"force": -0.5, "arm": 0.5}', "--allow-out-of-bounds"),
+        ]
+        for raw, fragment in rejected:
+            with self.subTest(inputs=raw):
+                res = self._cli("theory", "eval", "lever_moment", "--inputs", raw, "--json")
+                self.assertEqual(res.returncode, 1, res.stderr + res.stdout)
+                self.assertTrue(any(fragment in e for e in json.loads(res.stdout)["errors"]), res.stdout)
+        out = self._json("theory", "eval", "lever_moment", "--inputs", '{"force": 1001, "arm": 0.5}',
+                         "--allow-out-of-bounds")
+        self.assertEqual((out["status"], out["outputs"]["moment"]["value"]), ("provisional", 500.5))
+        self.assertEqual(len(out["warnings"]), 2)
+        self.assertTrue(all("outside the card's range" in w for w in out["warnings"]))
+        self._json("theory", "eval", "lever_moment", "--inputs", '{"force": 1, "arms": 1}', "--allow-out-of-bounds",
+                   code=1)
+        card = theory.resolve_card(self._layers(), "lever_moment").card
+        with self.assertRaises(theory.TheoryBoundsError):
+            theory.evaluate_card(card, {"force": 1001})
+        with self.assertRaises(theory.TheoryInputError):
+            theory.evaluate_card(card, [("force", 1)])
+
+    def _inspect_pdfs(self) -> Tuple[Path, Path]:
+        filler = "Workshop notes on general practice, safety briefings and the history of the trade."
+        pages = [
+            ["Contents", "1 Introduction", "2 Forming", "3 Charts", filler],
+            [filler, filler],
+            ["Bend allowance for a 90 degree bend", "Eq. 4: BA = A (R + K T)", "Table 2 K-factor by material",
+             "Example 1: T = 2 mm, R = 3 mm gives a bend allowance of 6.4 mm"],
+            ["Bend allowance worked example", "Example 2: T = 1.5 mm, R = 2 mm", "Table 3 bend allowance values"],
+            [filler, filler],
+            ["Chart: setback and bend allowance, Table 4", "T = 2 mm, 4 mm, 6 mm"],
+            [filler],
+            [filler, "End of notes"],
+        ]
+        pdf = self.base / "notes.pdf"
+        pdf.write_bytes(_pdf_bytes(pages, outline=[("1 Introduction", 1), ("2 Forming", 3), ("3 Charts", 6)]))
+        scan = self.base / "scan.pdf"
+        scan.write_bytes(_pdf_bytes([[], [], []], image_only=True))
+        return pdf, scan
+
+    def test_tc26_inspect_images_unsupported_files_and_missing_pypdf(self) -> None:
+        pdf, _ = self._inspect_pdfs()
+        png = self.base / "fig.png"
+        png.write_bytes(_png_bytes(640, 480))
+        jpg = self.base / "photo.jpg"
+        jpg.write_bytes(_jpeg_bytes(320, 200))
+        fake_png = self.base / "fake.png"
+        fake_png.write_bytes(b"not an image")
+
+        for path, size in ((png, (640, 480)), (jpg, (320, 200))):
+            out = self._json("theory", "inspect", str(path))
+            self.assertEqual((out["kind"], out["text_layer"], out["width"], out["height"]), ("image", False) + size)
+            self.assertIn("multimodal", out["guidance"])
+        self._json("theory", "inspect", str(fake_png), code=1)
+        self._json("theory", "inspect", str(self.base / "missing.pdf"), code=1)
+        _write_text(self.base, "notes.txt", "text")
+        self._json("theory", "inspect", str(self.base / "notes.txt"), code=1)
+
+        blocked = {"pypdf": None}
+        saved = {name: sys.modules.get(name) for name in blocked}
+        sys.modules.update(blocked)
+        try:
+            with self.assertRaises(theory.TheoryInspectError) as ctx:
+                theory.inspect_source(pdf, venv_python_hint="/opt/mnx/venv/bin/python")
+            self.assertIn("/opt/mnx/venv/bin/python", str(ctx.exception))
+        finally:
+            for name, module in saved.items():
+                if module is None:
+                    sys.modules.pop(name, None)
+                else:
+                    sys.modules[name] = module
+        runner = (
+            "import runpy, sys\n"
+            "sys.modules['pypdf'] = None\n"
+            "sys.argv = [sys.argv[1]] + sys.argv[2:]\n"
+            "runpy.run_path(sys.argv[0], run_name='__main__')\n"
+        )
+        env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "MNX_HOME")}
+        env.update(HOME=str(self.home), MNX_HOME=str(self.mnx_home))
+        res = subprocess.run([sys.executable, "-c", runner, str(LIBRARY_SCRIPT), "theory", "inspect", str(pdf),
+                              "--json"], capture_output=True, text=True, env=env, timeout=120)
+        self.assertEqual(res.returncode, 1, res.stderr + res.stdout)
+        self.assertIn("pypdf is not installed", json.loads(res.stdout)["error"])
+        self.assertIn("venv", json.loads(res.stdout)["error"])
+
+    def test_tc26_inspect_pdf_excerpt_scan_range_and_encryption(self) -> None:
+        pdf, scan = self._inspect_pdfs()
+        py = _pypdf_python()
+        if py is None:
+            self.skipTest("pypdf is not available; the PDF cases need ~/.monozukuri-next/venv or MNX_TEST_PYPDF_PYTHON")
+        out = self._json("theory", "inspect", str(pdf), "--query", "bend allowance", python=py)
+        self.assertEqual((out["kind"], out["page_count"], out["text_layer"], out["selected_by"]),
+                         ("pdf", 8, True, "query"))
+        chosen = [p["page"] for p in out["pages"]]
+        self.assertEqual(chosen, [3, 4, 6])
+        self.assertTrue(2 <= len(chosen) <= 5)
+        self.assertIn("Eq. 4", out["pages"][0]["text"])
+        self.assertEqual([(o["title"], o["page"]) for o in out["outline"]],
+                         [("1 Introduction", 1), ("2 Forming", 3), ("3 Charts", 6)])
+        out = self._json("theory", "inspect", str(pdf), "--max-pages", "2", python=py)
+        self.assertEqual((out["selected_by"], [p["page"] for p in out["pages"]]), ("engineering_signals", [3, 4]))
+        out = self._json("theory", "inspect", str(pdf), "--pages", "6-7", python=py)
+        self.assertEqual((out["selected_by"], [p["page"] for p in out["pages"]]), ("pages", [6, 7]))
+
+        out = self._json("theory", "inspect", str(scan), python=py)
+        self.assertEqual((out["text_layer"], out["image_count"]), (False, 3))
+        self.assertIn("scanned", out["guidance"])
+
+        out = self._json("theory", "inspect", str(pdf), "--pages", "999", python=py, code=1)
+        self.assertIn("beyond the last page 8", out["error"])
+        encrypted = self.base / "locked.pdf"
+        made = subprocess.run([py, "-I", "-c", ENCRYPT_PDF_SCRIPT, str(pdf), str(encrypted)], capture_output=True,
+                              text=True, timeout=120)
+        self.assertEqual(made.returncode, 0, made.stderr)
+        out = self._json("theory", "inspect", str(encrypted), python=py, code=1)
+        self.assertIn("encrypted", out["error"])
+        counter = (
+            "import runpy, sys, pypdf\n"
+            "calls = []\n"
+            "original = pypdf.PageObject.extract_text\n"
+            "def counting(self, *args, **kwargs):\n"
+            "    calls.append(1)\n"
+            "    return original(self, *args, **kwargs)\n"
+            "pypdf.PageObject.extract_text = counting\n"
+            "sys.argv = sys.argv[1:]\n"
+            "try:\n"
+            "    runpy.run_path(sys.argv[0], run_name='__main__')\n"
+            "finally:\n"
+            "    sys.stderr.write('extract_calls=%d\\n' % len(calls))\n"
+        )
+        env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "MNX_HOME")}
+        env.update(HOME=str(self.home), MNX_HOME=str(self.mnx_home))
+        for args, calls in ((("--pages", "6-7"), 2), (("--query", "bend allowance"), 8)):
+            res = subprocess.run([py, "-c", counter, str(LIBRARY_SCRIPT), "theory", "inspect", str(pdf), *args,
+                                  "--json"], capture_output=True, text=True, env=env, timeout=120)
+            self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+            self.assertIn(f"extract_calls={calls}", res.stderr)
+        out = self._json("theory", "inspect", str(scan), "--pages", "2", python=py)
+        self.assertEqual((out["text_layer"], out["image_count"]), (False, 1))
+        broken = self.base / "broken.pdf"
+        broken.write_bytes(b"%PDF-1.4\nthis is not a pdf body\n")
+        self._json("theory", "inspect", str(broken), python=py, code=1)
+
+    def test_tc27_cli_all_subcommands_exit_codes_and_rogue_pythonpath(self) -> None:
+        good = self._card("lever_moment")
+        bad = self._card("lever_bad", _theory_spec(formulas={"moment": "3 * force * arm"}))
+        png = self.base / "fig.png"
+        png.write_bytes(_png_bytes(8, 8))
+        material = self.base / "petg.json"
+        material.write_text(json.dumps(_material()), encoding="utf-8")
+        rogue = self.base / "rogue" / "mnx_core"
+        rogue.mkdir(parents=True)
+        (rogue / "__init__.py").write_text("raise SystemExit(99)\n", encoding="utf-8")
+        poisoned = {"PYTHONPATH": f"{rogue.parent}{os.pathsep}{PLUGIN_PYTHON_DIR}"}
+        cases = [
+            (("put", "materials", str(material), "--json"), 0),
+            (("list", "--json"), 0),
+            (("list", "--kind", "theory", "--json"), 0),
+            (("list", "--kind", "spells"), 2),
+            (("show", "theory", "beam_cantilever_rect", "--json"), 0),
+            (("show", "theory", "no_such_card", "--json"), 1),
+            (("show", "theory", "Bad-Id", "--json"), 1),
+            (("show", "materials", "petg_generic", "--json"), 0),
+            (("validate", str(good), "--json"), 0),
+            (("validate", str(bad), "--json"), 1),
+            (("validate", str(material), "--json"), 0),
+            (("validate", str(good), "--kind", "materials", "--json"), 1),
+            (("snapshot-fab", "--material", "petg_generic", "--json"), 0),
+            (("theory", "validate", str(good), "--json"), 0),
+            (("theory", "validate", str(bad), "--json"), 1),
+            (("theory", "validate", str(self.base / "missing.md"), "--json"), 1),
+            (("theory", "register", str(good), "--json"), 0),
+            (("theory", "register", str(good), "--json"), 1),
+            (("theory", "register", str(good), "--overwrite", "--json"), 0),
+            (("theory", "register", str(good), "--dest", "dev", "--json"), 1),
+            (("theory", "register", str(good), "--dest", "bundled"), 2),
+            (("theory", "register", str(good), "--lock-timeout", "0"), 2),
+            (("theory", "search", "--json"), 0),
+            (("theory", "search", "--query", "zzzz", "--json"), 0),
+            (("theory", "search", "--process", "fdm", "--domain", "strength_materials", "--json"), 0),
+            (("theory", "search", "--limit", "0"), 2),
+            (("theory", "search", "--limit", "51"), 2),
+            (("theory", "search", "--domain", "astrology"), 2),
+            (("theory", "search", "--process", "all"), 2),
+            (("theory", "eval", "lever_moment", "--inputs", LEVER_INPUTS, "--json"), 0),
+            (("theory", "eval", "lever_moment", "--inputs", '{"force": 5000}', "--json"), 1),
+            (("theory", "eval", "lever_moment", "--inputs", '{"force": 5000}', "--allow-out-of-bounds", "--json"), 0),
+            (("theory", "eval", "no_such_card", "--inputs", LEVER_INPUTS, "--json"), 1),
+            (("theory", "eval", "lever_moment"), 2),
+            (("theory", "eval", "lever_moment", "--inputs", "[1, 2]"), 2),
+            (("theory", "eval", "lever_moment", "--inputs", '{"force": 1, "force": 2}'), 2),
+            (("theory", "eval", "lever_moment", "--inputs", '{"force": NaN}'), 2),
+            (("theory", "inspect", str(png), "--json"), 0),
+            (("theory", "inspect", str(self.base / "missing.pdf"), "--json"), 1),
+            (("theory", "inspect", str(png), "--pages", "0"), 2),
+            (("theory", "inspect", str(png), "--pages", "1-11"), 2),
+            (("theory", "inspect", str(png), "--pages", "3-1"), 2),
+            (("theory", "inspect", str(png), "--max-pages", "11"), 2),
+            (("theory", "list"), 2),
+            (("theory",), 2),
+            (("list", "--dev-theory-dir", str(self.base / "nope"), "--json"), 1),
+            (("list", "--dev-theory-dir", "~/.monozukuri/theory", "--json"), 1),
+        ]
+        for args, code in cases:
+            with self.subTest(args=args):
+                res = self._cli(*args, extra_env=poisoned)
+                self.assertEqual(res.returncode, code, res.stderr + res.stdout)
+                if "--json" in args and code != 2:
+                    self.assertEqual(json.loads(res.stdout)["ok"], code == 0)
+        self.assertFalse((self.home / ".monozukuri").exists())
+        listed = self._json("list")
+        self.assertEqual([(r["kind"], r["id"]) for r in listed["records"]], [("materials", "petg_generic")])
+        self.assertEqual([c["id"] for c in listed["theory"]], ["lever_moment"] + list(BUNDLED_CARD_IDS))
+
+        lock = env_setup.SetupFileLock(self.user_dir / theory.LOCK_FILENAME, self.user_dir / theory.LOCK_INFO_FILENAME,
+                                       timeout_sec=5.0)
+        with lock:
+            started = time.monotonic()
+            res = self._cli("theory", "register", str(good), "--overwrite", "--lock-timeout", "0.2", "--json")
+            elapsed = time.monotonic() - started
+        self.assertEqual(res.returncode, 11, res.stderr + res.stdout)
+        self.assertLess(elapsed, 10.0)
+
+    def test_tc28_layer_boundary_stdlib_imports_comments_and_ai_words(self) -> None:
+        py_files = [MNX_CORE_DIR / name for name in NEW_CORE_MODULES] + [LIBRARY_SCRIPT]
+        for path in py_files:
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            for node, in_function in _imports(tree):
+                roots = _imported_roots(node)
+                names = [alias.name for alias in node.names]
+                with self.subTest(file=path.name, line=node.lineno):
+                    self.assertFalse(any(r.startswith("mnx_pro") for r in roots + names))
+                    if isinstance(node, ast.ImportFrom) and node.level:
+                        continue
+                    for root in roots:
+                        if in_function and path.name == "theory.py" and root == "pypdf":
+                            continue
+                        self.assertTrue(_is_stdlib(root) or root == "mnx_core", f"{path.name}: import {root}")
+        theory_tree = ast.parse((MNX_CORE_DIR / "theory.py").read_text(encoding="utf-8"))
+        lazy = [(node, f) for node, f in _imports(theory_tree) if "pypdf" in _imported_roots(node)]
+        self.assertTrue(lazy)
+        self.assertTrue(all(in_function for _, in_function in lazy))
+        for path in sorted(MNX_CORE_DIR.glob("*.py")):
+            for node, _ in _imports(ast.parse(path.read_text(encoding="utf-8"))):
+                mod = getattr(node, "module", None) or ""
+                self.assertFalse(mod.startswith("mnx_pro") or any(a.name.startswith("mnx_pro") for a in node.names),
+                                 f"{path.name}:{node.lineno}")
+
+        self.assertEqual(gate.check_python_comments(py_files), [])
+        card_files = sorted(BUNDLED_THEORY_DIR.glob("*.md")) + [BUNDLED_THEORY_DIR / "index.json"]
+        self.assertEqual(gate.check_ai_words(card_files), [])
+        banned = gate.load_banned_ai_words()
+        found = [
+            f"{path.name}:{lineno}: {word}"
+            for path in py_files
+            for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1)
+            for word, _ in banned
+            if word in line
+        ]
+        self.assertEqual(found, [])
+        for path in card_files:
+            self.assertTrue(path.read_text(encoding="utf-8").isascii(), path.name)
+
+
+    def test_xreview_repro_card_files_must_stay_inside_their_layer(self) -> None:
+        outside = _write_text(self.base / "outside", "evil.md", _card_text("evil"))
+        self.user_dir.mkdir(parents=True)
+        (self.user_dir / "evil.md").symlink_to(outside)
+        self._json("theory", "eval", "evil", "--inputs", LEVER_INPUTS, code=1)
+        self._json("show", "theory", "evil", code=1)
+        listed = {c["id"]: c for c in self._json("list", "--kind", "theory")["theory"]}
+        self.assertFalse(listed["evil"]["valid"])
+        self.assertTrue(any("outside" in e for e in listed["evil"]["errors"]), listed["evil"])
+        out = self._json("theory", "search", "--topic", "lever")
+        self.assertEqual(out["results"], [])
+        self.assertEqual([c["id"] for c in out["invalid_cards"]], ["evil"])
+        out = self._json("theory", "register", str(self._card("lever_moment")))
+        self.assertEqual(out["index_cards"], 1)
+        index = json.loads((self.user_dir / "index.json").read_text(encoding="utf-8"))
+        self.assertEqual([c["id"] for c in index["cards"]], ["lever_moment"])
+        self.assertEqual([Path(p).name for p in out["skipped_invalid"]], ["evil.md"])
+        self._json("theory", "register", str(self._card("evil", title="Lever moment, local copy")), code=1)
+        out = self._json("theory", "register", str(self.cards / "evil.md"), "--overwrite", "--allow-parallel-topic")
+        self.assertFalse((self.user_dir / "evil.md").is_symlink())
+        self.assertEqual(outside.read_text(encoding="utf-8"), _card_text("evil"))
+
+        _write_text(self.user_dir, "Plate_Moment.md", _card_text("plate_moment"))
+        listed = {c["id"]: c for c in self._json("list", "--kind", "theory")["theory"]}
+        self.assertFalse(listed["Plate_Moment"]["valid"])
+        self._json("theory", "eval", "plate_moment", "--inputs", LEVER_INPUTS, code=1)
+
+    def test_xreview_repro_list_all_reports_a_bad_dev_theory_dir(self) -> None:
+        bad = {theory.DEV_THEORY_ENV: str(self.base / "nonexistent")}
+        out = self._json("list", extra_env=bad)
+        self.assertIn("not an existing directory", out["theory_error"])
+        self.assertEqual(out["records"], [])
+        res = self._cli("list", extra_env=bad)
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertIn("theory: error:", res.stdout)
+        self._json("list", "--kind", "theory", extra_env=bad, code=1)
+        self._json("list", "--kind", "machines", extra_env=bad)
+        self._json("list", "--dev-theory-dir", str(self.base / "nonexistent"), code=1)
+
+
+    def test_review_repro_lone_surrogates_are_rejected_at_the_boundary(self) -> None:
+        bad = "\ud800"
+        case = _theory_spec()["test_cases"][0]
+        assert isinstance(case, dict)
+        spec_desc = _theory_spec(variables={
+            "force": {"desc": bad, "unit": "N", "min": 0.0, "max": 1000.0},
+            "arm": {"desc": "Lever arm length", "unit": "mm", "min": 1.0, "max": 1000.0, "default": 20.0},
+        })
+        texts = {
+            "title": _card_text("s_title", title='"\\ud800"'),
+            "source": _card_text("s_source", source='"p. 3 \\ud800"'),
+            "desc": _card_text("s_desc", spec_desc),
+            "name": _card_text("s_name", _theory_spec(test_cases=[dict(case, name=bad)])),
+            "source_ref": _card_text("s_ref", _theory_spec(test_cases=[dict(case, source_ref="p. 3 " + bad)])),
+        }
+        for label, text in texts.items():
+            card_id = text.split("\n")[1].split(": ")[1]
+            path = _write_text(self.cards, f"{card_id}.md", text)
+            with self.subTest(field=label):
+                check = theory.validate_theory_card(path)
+                self.assertFalse(check.valid)
+                self.assertTrue(any("UTF-8" in e for e in check.errors), check.errors)
+                for e in check.errors:
+                    e.encode("utf-8")
+                self._json("theory", "validate", str(path), code=1)
+                self._json("theory", "register", str(path), code=1)
+                self.assertFalse((self.user_dir / f"{card_id}.md").exists())
+        self._json("theory", "register", str(self._card("lever_moment")))
+        res = self._cli("theory", "eval", "lever_moment", "--inputs", '{"\\ud800": 1}', "--json")
+        self.assertEqual(res.returncode, 2, res.stderr + res.stdout)
+        out = self._json("theory", "inspect", str(self.base / "\udcff.pdf"), code=1)
+        self.assertIn("is not a file", out["error"])
+
+    def test_review_repro_validate_gate_needs_nonzero_used_inputs_and_both_branches(self) -> None:
+        case = _theory_spec()["test_cases"][0]
+        assert isinstance(case, dict)
+        holes = {
+            "zero_only": (_theory_spec(formulas={"moment": "force * arm * 1000"},
+                                       test_cases=[dict(case, inputs={"force": 0.0}, expected={"moment": 0.0},
+                                                        rel_tol=0.0, abs_tol=1e-6)]),
+                          "outputs.moment: every test case expects 0"),
+            "unused_arm": (_theory_spec(formulas={"moment": "force * 20"}),
+                           "variables.arm: is not used by any output"),
+            "untaken_else": (_theory_spec(formulas={"moment": "force * arm * (1.0 if force <= 500 else 3.0)"}),
+                             "formulas.moment: the 'else' branch of"),
+            "untaken_nested": (_theory_spec(formulas={
+                "moment": "force * arm * ((1.0 if arm < 50 else 0.5) if force <= 500 else 3.0)"},
+                test_cases=[case, dict(case, name="high", inputs={"force": 600.0, "arm": 10.0},
+                                       expected={"moment": 18000.0})]),
+                "formulas.moment: the 'else' branch of"),
+            "untaken_if": (_theory_spec(formulas={"moment": "force * arm * (3.0 if force > 500 else 1.0)"}),
+                           "formulas.moment: the 'if' branch of"),
+            "tiny_expected": (_theory_spec(formulas={"moment": "2 * force * arm"},
+                                           test_cases=[dict(case, inputs={"force": 0.0, "arm": 5.0},
+                                                            expected={"moment": 1e-300}, rel_tol=0.0,
+                                                            abs_tol=1e-6)]),
+                              "outputs.moment: every test case expects 0"),
+        }
+        for card_id, (spec, fragment) in holes.items():
+            path = _write_text(self.cards, f"{card_id}.md", _card_text(card_id, spec))
+            with self.subTest(card=card_id):
+                check = theory.validate_theory_card(path)
+                self.assertFalse(check.valid)
+                self.assertTrue(any(fragment in e for e in check.errors), check.errors)
+                self._json("theory", "validate", str(path), code=1)
+        both = _theory_spec(
+            formulas={"moment": "force * arm * (1.0 if force <= 500 else 3.0)"},
+            test_cases=[case, dict(case, name="high", inputs={"force": 600.0, "arm": 10.0},
+                                   expected={"moment": 18000.0}),
+                        dict(case, name="zero", inputs={"force": 0.0}, expected={"moment": 0.0}, rel_tol=0.0,
+                             abs_tol=1e-6)],
+        )
+        self.assertTrue(theory.check_card_text(_card_text("both", both), expected_id="both").valid)
+
+    def test_review_repro_query_without_searchable_words_is_an_argument_error(self) -> None:
+        png = self.base / "fig.png"
+        png.write_bytes(_png_bytes(8, 8))
+        for raw in ("x", "?", "a b", " "):
+            with self.subTest(query=raw):
+                self.assertEqual(self._cli("theory", "search", "--query", raw).returncode, 2)
+                self.assertEqual(self._cli("theory", "inspect", str(png), "--query", raw).returncode, 2)
+                with self.assertRaises(theory.TheoryError):
+                    theory.search_cards(self._layers(), query=raw)
+        self.assertEqual([r["id"] for r in self._json("theory", "search", "--query", "梁")["results"]], [])
+        self.assertEqual(theory.query_tokens("A x 梁 Beam beam"), ["梁", "beam"])
+
+    def test_review_repro_search_ties_follow_layer_order_before_id(self) -> None:
+        theory.register_card(self._card("lever_user", title="Lever moment"), theory.TheoryLayer("user", self.user_dir))
+        self.dev_dir.mkdir()
+        _write_text(self.dev_dir, "lever_dev.md", _card_text("lever_dev", title="Lever moment"))
+        _write_text(self.dev_dir, "lever_aaa.md", _card_text("lever_aaa", title="Lever moment"))
+        hits, _ = theory.search_cards(self._layers(str(self.dev_dir)), topic="lever", query="lever moment")
+        self.assertEqual([(h.layer, h.card.id) for h in hits],
+                         [("user", "lever_user"), ("dev", "lever_aaa"), ("dev", "lever_dev")])
+        self.assertEqual(len({h.score for h in hits}), 1)
+
+    def test_review2_repro_overwrite_keeps_the_cards_a_link_points_to(self) -> None:
+        for kind, link in (("sym", os.symlink), ("hard", os.link)):
+            with self.subTest(link=kind):
+                topics = ("lever", kind)
+                self._json("theory", "register", str(self._card(f"real_{kind}", topics=topics)))
+                link(f"real_{kind}.md" if kind == "sym" else str(self.user_dir / f"real_{kind}.md"),
+                     str(self.user_dir / f"foo_{kind}.md"))
+                new = self._card(f"foo_{kind}", topics=topics, title="Lever moment, new")
+                out = self._json("theory", "register", str(new), "--overwrite", code=1)
+                self.assertIn(f"real_{kind}", out["error"])
+                out = self._json("theory", "register", str(new), "--overwrite", "--allow-parallel-topic")
+                self.assertEqual(out["parallel_topics"], [f"real_{kind}"])
+                index = json.loads((self.user_dir / "index.json").read_text(encoding="utf-8"))
+                self.assertIn(f"real_{kind}", [c["id"] for c in index["cards"]])
+                self.assertEqual((self.user_dir / f"real_{kind}.md").read_text(encoding="utf-8"),
+                                 _card_text(f"real_{kind}", topics=topics))
+                self.assertFalse((self.user_dir / f"foo_{kind}.md").is_symlink())
+
+        old = _card_text("case_moment", topics=("lever", "case"))
+        alias = _write_text(self.user_dir, "Case_Moment.md", old)
+        new = self._card("case_moment", topics=("lever", "case"), title="Lever moment, case")
+        for flags in ((), ("--overwrite",)):
+            with self.subTest(flags=flags):
+                out = self._json("theory", "register", str(new), *flags, code=1)
+                self.assertIn("letter case", out["error"])
+                self.assertIn("Case_Moment.md", out["error"])
+                self.assertEqual(alias.read_text(encoding="utf-8"), old)
+                self.assertEqual(sorted(p.name for p in self.user_dir.iterdir() if p.name.lower() == "case_moment.md"),
+                                 ["Case_Moment.md"])
+        alias.unlink()
+        self._json("theory", "register", str(new))
+        self.assertEqual(self._json("show", "theory", "case_moment")["card"]["title"], "Lever moment, case")
+
+    def test_review2_repro_json_output_stays_valid_on_a_narrow_console(self) -> None:
+        title = "Lever moment \U0001f600 é 梁"
+        card = self._card("emoji_moment", title=title)
+        self._json("theory", "register", str(card))
+        for encoding in ("ascii", "cp932"):
+            env = {"PYTHONIOENCODING": encoding}
+            with self.subTest(encoding=encoding):
+                self.assertEqual(self._json("show", "theory", "emoji_moment", extra_env=env)["card"]["title"], title)
+                out = self._json("theory", "search", "--query", "lever \U0001f600", extra_env=env)
+                self.assertEqual(out["results"][0]["title"], title)
+                self.assertEqual(self._json("theory", "validate", str(card), extra_env=env)["id"], "emoji_moment")
+        res = self._cli("show", "theory", "emoji_moment", extra_env={"PYTHONIOENCODING": "ascii"})
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn("\\U0001f600", res.stdout)
+        self.assertIn("梁", self._cli("show", "theory", "emoji_moment", "--json").stdout)
+
+    def test_review2_repro_deep_nesting_is_rejected_without_a_traceback(self) -> None:
+        nested = "[" * 1500 + "]" * 1500
+        inputs = '{"force": %s}' % nested
+        try:
+            json.loads(inputs)
+            code = 1
+        except RecursionError:
+            code = 2
+        self._json("theory", "register", str(self._card("lever_moment")))
+        res = self._cli("theory", "eval", "lever_moment", "--inputs", inputs, "--json")
+        self.assertEqual(res.returncode, code, res.stderr[-2000:])
+        self.assertNotIn("Traceback", res.stderr)
+        if code == 1:
+            self.assertIn("inputs.force", json.loads(res.stdout)["errors"][0])
+        text = _card_text("deep_moment").replace('"Force at the end of the lever"', nested)
+        self.assertFalse(theory.check_card_text(text, expected_id="deep_moment").valid)
+        path = _write_text(self.cards, "deep_moment.md", text)
+        res = self._cli("theory", "validate", str(path), "--json")
+        self.assertEqual(res.returncode, 1, res.stderr[-2000:])
+        self.assertFalse(json.loads(res.stdout)["ok"])
+        self.assertEqual(theory.unencodable_text(json.loads('{"a": %s}' % ("[" * 600 + '"\\ud800"' + "]" * 600)),
+                                                 "x")[0][:5], "x.a[0")
+
+    def test_review2_repro_core_inspect_checks_pages_and_query(self) -> None:
+        png = self.base / "fig.png"
+        png.write_bytes(_png_bytes(8, 8))
+        with self.assertRaises(theory.TheoryError):
+            theory.inspect_source(png, query="x")
+        pdf, _ = self._inspect_pdfs()
+        bad_pages: Tuple[object, ...] = ([0], [-1], ["3"], [1.5], [True], list(range(1, 12)), [2, 2], [], 3)
+        for path in (png, pdf):
+            for pages in bad_pages:
+                with self.subTest(path=path.name, pages=pages):
+                    with self.assertRaises(theory.TheoryInspectError) as ctx:
+                        theory.inspect_source(path, pages=pages)
+                    self.assertIn("pages", str(ctx.exception))
+                    self.assertNotIn("pypdf", str(ctx.exception))
+
+    def test_review2_repro_selected_pages_without_text_are_not_called_a_scanned_pdf(self) -> None:
+        py = _pypdf_python()
+        if py is None:
+            self.skipTest("pypdf is not available; the PDF cases need ~/.monozukuri-next/venv or MNX_TEST_PYPDF_PYTHON")
+        body = ["Bend allowance for a 90 degree bend, Eq. 4: BA = A (R + K T), Table 2 K-factor by material"]
+        pdf = self.base / "figure_page.pdf"
+        pdf.write_bytes(_pdf_bytes([body, ["12"], body]))
+        out = self._json("theory", "inspect", str(pdf), python=py)
+        self.assertTrue(out["text_layer"])
+        out = self._json("theory", "inspect", str(pdf), "--pages", "2", python=py)
+        self.assertFalse(out["text_layer"])
+        self.assertIn("selected pages", out["guidance"])
+        self.assertNotIn("scanned PDF", out["guidance"])
 
 
 if __name__ == "__main__":

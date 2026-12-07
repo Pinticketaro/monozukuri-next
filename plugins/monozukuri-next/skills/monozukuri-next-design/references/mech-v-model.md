@@ -89,11 +89,11 @@ While `mnx_synth` handles tightly coupled multi-parameter solvers (e.g., 6-DOF r
 | Subcommand | Role | Deterministic Guardrails |
 |---|---|---|
 | `inspect <pdf_or_image>` | Extracts PDF TOC/headings and keyword/unit match pages via `pypdf` | Slices only the relevant 2–5 pages so LLM extraction avoids context bloat |
-| `validate <card.md>` | Validates frontmatter (`id`, `domain`, `topics`, `processes`, `source` with page/table, `provenance`, `units`), variable bounds, safe AST expressions, and runs `test_cases` | Mechanically blocks registration unless every formula/lookup output matches the source's worked examples or table reference values |
-| `register <card.md>` | Registers validated cards and rebuilds `index.json` | Rejects ID collisions, missing sources, or unverified `test_cases` |
-| `search` / `eval` | Searches cards on demand by topic/process and runs `<card_id> --inputs '{...}'` | Executes user-added and built-in formulas with the same safe AST evaluator as the parameter DAG (zero LLM mental math) |
+| `validate <card.md>` | Validates frontmatter (`id`, `domain`, `title`, `topics`, `processes`, `source` with page/table, `provenance`, `units`), variable bounds, safe AST expressions, and runs `test_cases` | Mechanically blocks registration unless every formula/lookup output matches the source's worked examples or table reference values |
+| `register <card.md> [--dest user\|dev]` | Registers validated cards and rebuilds `index.json` | Rejects ID collisions (unless `--overwrite`), cards with the same domain, topics, inputs and outputs for overlapping processes (unless `--allow-parallel-topic`), missing sources, or unverified `test_cases` |
+| `search` / `eval` | Searches cards on demand by topic/process and runs `<card_id> --inputs '{...}'` | Executes user-added and built-in formulas with the same safe AST evaluator as the parameter DAG (zero LLM mental math); `eval` re-runs `validate` first and rejects out-of-range inputs unless `--allow-out-of-bounds` (result marked `provisional`) |
 
-- **3-Tier Resolution Precedence**: `1. User library (~/.monozukuri-next/library/theory/)` (highest priority override) → `2. Bundled public fact cards` (non-copyrightable physical laws and standard reference facts only) → `3. Dev-workspace research (research/mech_theory/, dev only)`.
+- **3-Layer Theory Resolution**: `1. User library (~/.monozukuri-next/library/theory/)` (highest priority override) → `2. Bundled public fact cards` (`assets/theory_bundled/`, read-only; non-copyrightable physical laws and standard reference facts only) → `3. Dev-workspace research (research/mech_theory/, dev only)`. Layer 3 comes from `--dev-theory-dir`, then `MNX_DEV_THEORY_DIR` (an empty value turns it off), then `<ws>/research/mech_theory` when the plugin sits in `<ws>/repo/plugins/monozukuri-next`. A card that hides the same `id` in a lower layer reports them in `overrides_layers`. (Part lookup uses the separate **3-Stage Part Sourcing Order**.)
 
 ---
 

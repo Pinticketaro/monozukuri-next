@@ -67,7 +67,7 @@ When continuing an existing project ("〇〇の続き" / "continue X"), run:
 
 ### 3. Apply Feedback & Create the Next Version (`vNN`)
 1. Read `review/feedback_local.json` and confirm interpretation only if a freeform comment is ambiguous.
-2. Copy `params/v01.json` → `params/v02.json` (or branch `v02a.json` / `v02b.json` with `"parent": "v01"` when comparing alternatives).
+2. Copy `params/v01.json` → `params/v02.json` (or branch `v02a.json` / `v02b.json` with `"parents": ["v01"]` when comparing alternatives).
 3. Update `design/spec_v02.json` and `model.py` if topology, joints, or interfaces changed; keep `out/v01/` untouched (plus `out/vNN/model_snapshot.py` is archived automatically by `build_version.py`).
 4. Author `out/v02/manifest.json` (`stage`, `summary`, `changes`, `questions`) in the user's display language.
 5. Run `<python> ../monozukuri-next-design/scripts/build_version.py "<project-dir>" v02`.

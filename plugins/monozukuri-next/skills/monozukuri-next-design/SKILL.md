@@ -49,16 +49,16 @@ Designs production-ready parts, multi-part enclosures, and moving mechanisms in 
 ## Workflow
 
 ### Step 1: Classify Complexity Tier & Gather Missing Inputs
-1. Follow the **3-Tier Part Sourcing Order**:
+1. Follow the **3-Stage Part Sourcing Order**:
    1. **Built-in Standard Catalog (`mnx_core.catalog`)**: Use bundled offline `JIS`/`ISO` fasteners, bearings (`608ZZ`, etc.), shafts, `2020`/`2040` extrusions, `GT2` pulleys, common actuators (`NEMA17`, `28BYJ-48`, `SG90`), and standard I/O openings first.
-   2. **User Personal Library (`~/.monozukuri-next/library/`)**: Inspect via `<python> scripts/library.py list` for user-measured machines, materials, supplier profiles (MISUMI meviy, JLCCNC, JLC3DP, SendCutSend), custom COTS parts, and `theory/` (Executable Theory Cards authored from user handbooks, datasheets, or company standards via `library.py theory inspect -> validate -> register` and queried on demand via `search` / `eval`).
+   2. **User Personal Library (`~/.monozukuri-next/library/`)**: Inspect via `<python> scripts/library.py list` for user-measured machines, materials, supplier profiles (MISUMI meviy, JLCCNC, JLC3DP, SendCutSend), custom COTS parts, and `theory/` (Executable Theory Cards authored from user handbooks, datasheets, or company standards via `library.py theory inspect -> validate -> register` and queried on demand via `search` / `eval`). `library.py` subcommands: `list`, `show`, `validate`, `put`, `record`, `snapshot-fab`, and `theory {inspect,validate,register,search,eval}`.
    3. **Project Imported STEP**: Import KiCad PCB `.step` or custom external STEP components.
 2. Classify the request into one Complexity Tier:
    - **Tier 1 (Single Static Part)**: 1 manufactured part, no moving joints, no PCB/COTS subassembly.
    - **Tier 2 (Multi-Part Static Assembly / Precision CNC or Sheet Metal)**: Multiple mated parts, fasteners/tabs, enclosures with PCBs/connectors (including imported KiCad `STEP` boards), bent sheet metal, or multi-setup CNC parts.
    - **Tier 3 (Moving Mechanism / Mechatronics)**: Revolute/linear motion, motors, shafts, bearings, gears, linkages, springs, or sensors.
 3. Ask only missing decisions using structured multiple-choice questions (`ask_question` / `AskUserQuestion` when available; max 4 questions per round, 2–4 options each, recommended option first with `(Recommended)` / `（おすすめ）`):
-   - **Manufacturing route & processes**: Hybrid (local machines + suppliers), Full-fabless (100% online suppliers + COTS), or local-only (`fdm`, `sla`, `sls`, `laser`, `cnc_mill`, `cnc_turn`, `sheet_metal`).
+   - **Manufacturing route & processes**: Hybrid (local machines + suppliers), Full-fabless (100% online suppliers + COTS), or local-only (`fdm`, `sla`, `sls`, `laser`, `cnc_mill`, `cnc_turn`, `cnc_2d`, `sheet_metal`).
    - **Mating COTS parts / PCB STEP / payload dimensions**: Offer library parts first; otherwise propose standard sizes or ask for datasheet/KiCad `STEP`, marking unverified dimensions `"status": "provisional"`.
    - **Material & workspace folder**.
 
@@ -79,7 +79,7 @@ Never rely on LLM mental math for motor sizing, GT2 belt center distances, beari
 <python> scripts/scaffold.py --dest "<abs-path>" --title "<title>" --tier <1|2|3> --processes <csv> --lang <ja|en> [--git]
 ```
 Read `references/build123d-patterns.md` and `references/dfm-rules.md`, then author `params/v01.json` and `model.py`:
-- **Parameters DAG (`params/v01.json`)**: Store COTS max envelopes and `fab` process variables as root nodes; express derived dimensions (`screw_len`, `boss_od`, `slot_w`, axial spacers) using `"expr"` formulas so `K7` guarantees zero stale values. Every item carries `unit`, `status`, `basis`, and `label` (`label_ja` when `ja`).
+- **Parameters DAG (`params/v01.json`)**: Store COTS max envelopes and `fab` process variables as root nodes; express derived dimensions (`boss_od`, `slot_w`, axial spacers) using `"expr"` formulas (their dependencies come from the expression, so they never carry `depends`). A value picked from a standard series stays a fixed `value` with `depends` and `verified_with`, e.g. `"screw_len": {"value": 12.0, "depends": ["body_d", "wall_t"], "verified_with": {"body_d": 24.0, "wall_t": 4.0}, "status": "standard", ...}`, so `K7-stale` flags it when an upstream value changes. Every item carries `unit`, `status`, `basis`, and `label` (`label_ja` when `ja`).
 - **4-Section `model.py` Rule**:
   1. `Skeleton`: Compute master datums, axes, and Key Characteristics (KCs) from `P`. Zero magic coordinate offsets buried inside parts.
   2. `COTS & Keepouts`: Instantiate built-in catalog hardware (`catalog_part`, `extrusion_frame`) and COTS solids using **datasheet maximum dimensions**, plus plug insertion prisms (extending outside the enclosure), wire-bend + `wire_slack_bay` keepouts, and wrench/driver cylinders.

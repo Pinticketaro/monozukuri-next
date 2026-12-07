@@ -8,7 +8,7 @@ Every manufacturing limit or clearance stored in `params/vNN.json` (`fab`) or ci
 2. **`supplier`** — Published capability table of the chosen rapid-manufacturing supplier (e.g., MISUMI meviy, JLCCNC, JLC3DP, SendCutSend) with URL/doc version and access date.
 3. **`standard`** — National/international engineering standard (`JIS B 1001`, `JIS B 0401`, `ISO 2768-mK`, `ISO 4762`).
 4. **`guideline`** — Machine/material vendor design guide (Ultimaker, Formlabs, Trotec, Prusa, ACRYLITE).
-5. **`initial` / `rule_of_thumb`** — Conservative starting value used only until coupons or supplier specs are locked. Never present an `initial` value as a universal physical law.
+5. **`initial`** — Conservative starting value (a rule of thumb) used only until coupons or supplier specs are locked. Never present an `initial` value as a universal physical law. `rule_of_thumb` is not a valid status value.
 
 ---
 
@@ -17,7 +17,7 @@ Every manufacturing limit or clearance stored in `params/vNN.json` (`fab`) or ci
 | Feature | Starting Baseline | Status | Notes & Coupon / Redesign Rule |
 |---|---|---|---|
 | Fit clearance (per side) | Press `0.05–0.10 mm`, Snug/Locating `0.20 mm`, Sliding/Revolute `0.35–0.40 mm` | `guideline` | Measure with 3-step fit coupon (`coupons.py`) on actual printer + filament |
-| Vertical hole shrinkage | `+0.15 to +0.20 mm` on diameter (or slicer X-Y hole compensation — **never both**) | `rule_of_thumb` | Verify sign and magnitude once per printer |
+| Vertical hole shrinkage | `+0.15 to +0.20 mm` on diameter (or slicer X-Y hole compensation — **never both**) | `initial` | Verify sign and magnitude once per printer |
 | Overhang angle | `>= 45°` from horizontal without support | `guideline` | Use 45° roof/teardrop top on horizontal holes & slots (`> 3 mm`) |
 | Bridge span | `<= 5.0 mm` conservative (`<= 10 mm` tuned) | `guideline` | Above limit, add 45° arch/roof or local sacrificial rib |
 | Min wall / pin | Wall `>= 2 × nozzle_d` (`0.8 mm` min, `1.6 mm` structural); vertical pin `>= 5.0 mm` | `guideline` | Replace thin printed pins `< 4 mm` with steel dowel pins or M2/M3 screws |

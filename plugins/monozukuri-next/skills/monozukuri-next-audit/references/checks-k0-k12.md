@@ -60,10 +60,11 @@ All check scripts are **deterministic, fact-only measurement engines**: they com
 - **Thresholds**: Collision `> 0` → **`blocker`**; clearance to metal sheet/chassis `< 1.5 mm` without insulating sheet → **`blocker`**.
 
 ### `K7` — Parameter DAG Acyclicity & Stale Dependency Detection
-- **Input**: `params/vNN.json` (`expr` AST + explicit `depends`) and parent version `params/v(NN-1).json`.
-- **Checks**:
-  1. Topological sort of parameter dependency graph; cycle detected → **`blocker`** (Coupled loop).
-  2. Static value whose `depends` ancestor changed since parent version without changing or marking re-verified → **`blocker`**.
+- **Input**: `params/vNN.json` (`expr` AST references + fixed values' `depends` / `verified_with` / `decoupled_from`) and, when the file declares `"parents": ["<pver>"]`, the parent version `params/<pver>.json`.
+- **Checks** (`mnx_core.params_dag.check_k7`; each finding has `parts` like `"param:<key>"` and `location_mm: null`):
+  1. **`K7-cycle`** → **`blocker`**: a cycle in the parameter dependency graph (coupled loop); `measured.cycle_path` holds the shortest cycle, rotated to start at its smallest key.
+  2. **`K7-stale`** → **`blocker`**: a fixed value whose `verified_with[u]` no longer matches the current upstream value (`|P[u] - verified_with[u]| > max(1e-6, 1e-6·|P[u]|)`), or, against the parent version, a value that kept its number after an upstream it used to depend on changed and the dependency was dropped. An intended cut passes only with `decoupled_from` naming that upstream and an updated `basis`. `sync_verified_with` refreshes `verified_with` after re-checking.
+  3. **`K7-parent`**: the declared parent file is missing (**`blocker`** when the parent is required, otherwise **`unverified`**), invalid, or has a different `version` (**`blocker`**).
 
 ### `K8` — Solid Validity, Mesh Watertightness & Real Bounding-Box Envelope
 - **Input**: Per-part B-rep solids + STL meshes + `print_up` / stock orientation + machine/supplier build limits.
@@ -132,3 +133,5 @@ Inspects exact OpenCascade B-rep faces/edges:
   ]
 }
 ```
+
+`location_mm` and `auto_section` are `null` for checks that have no place in the model (`K0`, `K7`); `parts` may be empty for findings about the whole project.

@@ -1,0 +1,68 @@
+{
+  "schema_version": 1,
+  "cards": [
+    {
+      "id": "beam_cantilever_rect",
+      "domain": "strength_materials",
+      "title": "Cantilever beam with a rectangular section and an end load (linear theory)",
+      "topics": [
+        "beam",
+        "cantilever",
+        "bending_stress",
+        "deflection"
+      ],
+      "processes": [
+        "all"
+      ],
+      "source": "NASA TM-108454 (L. D. Craig, NASA Marshall Space Flight Center, May 1994), Case I example, pp. 3-4: I = b t^3 / 12, linear-theory tip deflection delta_v = P L^3 / (3 E I), sigma_max = M c / I",
+      "provenance": "physics",
+      "units": "SI-mm",
+      "inputs": [
+        "beam_length",
+        "elastic_modulus",
+        "section_height",
+        "section_width",
+        "tip_force"
+      ],
+      "outputs": [
+        "max_bending_stress",
+        "root_bending_moment",
+        "second_moment_of_area",
+        "tip_deflection"
+      ],
+      "sha256": "f0261177521475ed6ff876851c2c7b1be323c113fcbe5a72c290b8e79c483ffb"
+    },
+    {
+      "id": "sheet_metal_bend_allowance",
+      "domain": "manufacturing_dfm",
+      "title": "Sheet metal bend allowance, setback and flat length with a K-factor",
+      "topics": [
+        "sheet_metal",
+        "bend_allowance",
+        "k_factor",
+        "flat_pattern"
+      ],
+      "processes": [
+        "sheet_metal"
+      ],
+      "source": "Neutral-axis arc-length geometry; US Navy training manual Aviation Structural Mechanic (H&S) 3&2, p. 13-20 (bend allowance for any bend from 1 to 180 degrees; setback SB = R + T for a 90-degree bend)",
+      "provenance": "physics",
+      "units": "SI-mm",
+      "inputs": [
+        "bend_angle",
+        "flange_a_outer",
+        "flange_b_outer",
+        "inner_radius",
+        "k_factor",
+        "thickness"
+      ],
+      "outputs": [
+        "bend_allowance",
+        "bend_deduction",
+        "flat_length",
+        "outside_setback"
+      ],
+      "sha256": "803541251e97562a20f94e388ede1d83cdde7925ff82908782e16135e3116ef1"
+    }
+  ]
+}
