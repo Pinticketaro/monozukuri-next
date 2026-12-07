@@ -2,21 +2,29 @@
 from __future__ import annotations
 
 import copy
+import csv
+import io
 import json
 import math
+import os
+import shutil
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from typing import Dict, List, Optional
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PLUGIN_PYTHON_DIR = REPO_ROOT / "plugins" / "monozukuri-next" / "python"
+LIBRARY_SCRIPT = REPO_ROOT / "plugins" / "monozukuri-next" / "skills" / "monozukuri-next-design" / "scripts" / "library.py"
 
 # 理由: 単体テストから mnx_core を直接読み込むため（プラグインはインストールせずに使う）
 if str(PLUGIN_PYTHON_DIR) not in sys.path:
     sys.path.insert(0, str(PLUGIN_PYTHON_DIR))
 
+from mnx_core import env_setup, library_store
 from mnx_core.params_dag import (
     CheckFinding,
     ParamsCycleError,
@@ -795,6 +803,865 @@ class ParamsDagTests(unittest.TestCase):
             del broken[key]
             with self.subTest(missing=key):
                 self._assert_error(_doc(copy.deepcopy(params), stacks=[broken]), f"missing keys ['{key}']")
+
+
+NOW = "2026-12-08T09:00:00Z"
+COUPON_HEADER = ",".join(library_store.COUPON_CSV_HEADERS)
+
+
+def _src(**extra: object) -> Dict[str, object]:
+    out: Dict[str, object] = {"citation": "Vendor datasheet, Table 2", "accessed_or_measured_date": "2026-12-01"}
+    out.update(extra)
+    return out
+
+
+def _meta(**extra: object) -> Dict[str, object]:
+    out: Dict[str, object] = {
+        "measured_date": "2026-12-01",
+        "instrument": "Digital caliper 0.01 mm",
+        "sample_count": 3,
+        "conditions": "PETG, 0.2 mm layer, 23 C",
+        "samples": [0.19, 0.2, 0.21],
+        "coupon_id": "fit_m3_2026-12-01",
+    }
+    out.update(extra)
+    return out
+
+
+def _record(kind: str, rid: str, status: str, **extra: object) -> Dict[str, object]:
+    out: Dict[str, object] = {
+        "schema_version": 1,
+        "id": rid,
+        "kind": kind,
+        "name": f"Test {rid}",
+        "status": status,
+        "source": _src(version_or_year="2024") if status == "supplier" else _src(),
+        "updated_at": NOW,
+    }
+    if status == "measured":
+        out["measurement_meta"] = _meta()
+    out.update(extra)
+    return out
+
+
+def _fdm_machine() -> Dict[str, object]:
+    return _record(
+        "machines", "bambu_p1s", "supplier",
+        process="fdm",
+        envelope_mm={"x": 256.0, "y": 256.0, "z": 256.0},
+        specs={
+            "nozzle_d": {"value": 0.4, "unit": "mm", "label": "Nozzle diameter"},
+            "clr_fit": {
+                "value": 0.2, "unit": "mm", "status": "measured", "label": "Locating fit clearance",
+                "label_ja": "位置決めはめあいクリアランス", "tolerance": {"kind": "sym", "tol": 0.03},
+                "source": _src(citation="coupons.csv#fit_m3_2026-12-01"), "measurement_meta": _meta(),
+            },
+        },
+        settings={"slicer": "Bambu Studio 1.10"},
+    )
+
+
+def _laser_machine() -> Dict[str, object]:
+    return _record(
+        "machines", "xtool_s1", "measured",
+        process="laser",
+        envelope_mm={"x": 498.0, "y": 319.0, "z": None},
+        specs={"kerf": {"value": 0.15, "unit": "mm", "label": "Kerf width"}},
+        settings={"kerf_mode": "precompensated"},
+    )
+
+
+def _material() -> Dict[str, object]:
+    return _record(
+        "materials", "petg_generic", "supplier",
+        category="thermoplastic",
+        processes=["fdm"],
+        laser_safe=None,
+        hazard_note=None,
+        specs={
+            "density": {"value": 1.27, "unit": "g_per_cm3"},
+            "clr_fit": {"value": 0.25, "unit": "mm", "status": "guideline", "label": "Generic PETG clearance"},
+            "min_wall": {"value": 1.2, "unit": "mm", "status": "standard"},
+        },
+    )
+
+
+def _part() -> Dict[str, object]:
+    return _record(
+        "parts", "usb_c_receptacle", "supplier",
+        category="connector",
+        part_number="GCT USB4105-GF-A",
+        max_dims_mm={"x": 8.94, "y": 7.35, "z": 3.31},
+        specs={"spring_rate": {"value": 1.5, "unit": "N_per_mm", "label": "Latch spring rate"}},
+        joints=[{"id": "mount", "kind": "rigid", "origin_mm": [0.0, 0.0, 0.0], "axis": [0.0, 0.0, 1.0],
+                 "limits": None, "drive_lock": None}],
+        keepouts=[
+            {"id": "body", "kind": "cots_max", "shape": "box", "origin_mm": [0.0, 0.0, 0.0],
+             "size_mm": [8.94, 7.35, 3.31]},
+            {"id": "plug", "kind": "io_plug", "shape": "box", "origin_mm": [0.0, -15.0, 0.0],
+             "size_mm": [12.4, 15.0, 6.5], "direction": [0.0, -1.0, 0.0]},
+            {"id": "cable", "kind": "wire_bend", "shape": "cylinder", "origin_mm": [0.0, -30.0, 0.0],
+             "diameter_mm": 4.0, "length_mm": 20.0, "axis": [0.0, -0.6, 0.8]},
+        ],
+    )
+
+
+def _supplier() -> Dict[str, object]:
+    return _record(
+        "suppliers", "jlccnc", "standard",
+        processes=["cnc_mill", "sheet_metal"],
+        envelope_max_mm={"cnc_mill": {"x": 400.0, "y": 300.0, "z": 150.0},
+                         "sheet_metal": {"x": 600.0, "y": 600.0, "z": None}},
+        specs={
+            "k_factor": {"value": 0.44, "unit": "ratio", "label": "Bend K factor"},
+            "clr_fit": {"value": 0.1, "unit": "mm", "status": "guideline"},
+            "min_wall": {"value": 0.8, "unit": "mm"},
+        },
+        rules={"min_hole_d": {"value": 1.0, "unit": "mm", "comparator": ">=", "severity": "blocker",
+                              "description": "Smallest drill", "process": "cnc_mill", "material_category": "aluminum"}},
+    )
+
+
+def _coupon_line(coupon_id: str, target_kind: str, target_id: str, param_key: str, samples: List[str],
+                 adopted: str, measured_date: str, unit: str = "mm") -> str:
+    cells = [coupon_id, target_kind, target_id, param_key, unit] + samples + [
+        adopted, "Digital caliper 0.01 mm", "Plywood 3 mm, air assist on", measured_date]
+    buf = io.StringIO()
+    csv.writer(buf, lineterminator="").writerow(cells)
+    return buf.getvalue()
+
+
+class LibraryStoreTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.base = Path(self._tmp.name)
+        self.home = self.base / "home"
+        self.home.mkdir()
+        self.mnx_home = self.home / ".monozukuri-next"
+        self.library = self.mnx_home / "library"
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _cli(self, *args: str, extra_env: Optional[Dict[str, str]] = None) -> subprocess.CompletedProcess:
+        env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "MNX_HOME", "MNX_CACHE_DIR", "MNX_UV_BIN")}
+        env.update(HOME=str(self.home), MNX_HOME=str(self.mnx_home))
+        env.update(extra_env or {})
+        return subprocess.run([sys.executable, str(LIBRARY_SCRIPT), *args], capture_output=True, text=True,
+                              env=env, timeout=60)
+
+    def _put(self, kind: str, record: Dict[str, object]) -> None:
+        library_store.put_record(self.library, kind, record, now=NOW)
+
+    def _assert_record_error(self, record: object, fragment: str) -> None:
+        errors = library_store.validate_record(record)
+        self.assertTrue(any(fragment in e for e in errors), msg=f"expected {fragment!r} in {errors}")
+
+    def test_tc15_library_records_units_and_reserved_ids(self) -> None:
+        for record in (_fdm_machine(), _laser_machine(), _material(), _part(), _supplier()):
+            with self.subTest(record=record["id"]):
+                self.assertEqual(library_store.validate_record(record), [])
+
+        aux = _fdm_machine()
+        aux["id"] = "aux"
+        self._assert_record_error(aux, "id: 'aux'")
+        self._assert_record_error(dict(_fdm_machine(), id="AUX"), "id: 'AUX'")
+
+        no_meta = _laser_machine()
+        del no_meta["measurement_meta"]
+        self._assert_record_error(no_meta, "measurement_meta: is required")
+        spec_no_meta = _fdm_machine()
+        del spec_no_meta["specs"]["clr_fit"]["measurement_meta"]
+        self._assert_record_error(spec_no_meta, "specs.clr_fit: 'measurement_meta' is required")
+
+        no_version = _material()
+        no_version["source"] = _src()
+        self._assert_record_error(no_version, "status 'supplier' needs 'version_or_year' or 'url'")
+        self.assertEqual(library_store.validate_record(dict(_material(), source=_src(url="https://example.com"))), [])
+        spec_supplier = _supplier()
+        spec_supplier["specs"]["k_factor"]["status"] = "supplier"
+        self._assert_record_error(spec_supplier, "specs.k_factor (inherited source)")
+
+        for z in ("missing", None):
+            no_z = _fdm_machine()
+            if z == "missing":
+                del no_z["envelope_mm"]["z"]
+            else:
+                no_z["envelope_mm"]["z"] = None
+            with self.subTest(z=z):
+                self._assert_record_error(no_z, "envelope_mm.z: is required for 3D process 'fdm'")
+        laser_zero_z = _laser_machine()
+        laser_zero_z["envelope_mm"]["z"] = 0
+        self._assert_record_error(laser_zero_z, "envelope_mm.z: must be a finite number > 0")
+        unsafe = dict(_material(), processes=["laser"], laser_safe=False, hazard_note=None)
+        self._assert_record_error(unsafe, "hazard_note: is required when laser_safe is false")
+        self._assert_record_error(unsafe, "processes: 'laser' is listed but laser_safe is false")
+        pvc = dict(_material(), processes=["fdm"], laser_safe=False, hazard_note="Releases HCl when heated")
+        self.assertEqual(library_store.validate_record(pvc), [])
+
+        other = [
+            (dict(_material(), category="unobtainium"), "category: must be one of"),
+            (dict(_fdm_machine(), extra=1), "unknown keys ['extra']"),
+            (dict(_fdm_machine(), schema_version=True), "schema_version"),
+            (dict(_fdm_machine(), updated_at="2026-12-08 09:00:00"), "updated_at"),
+            (dict(_fdm_machine(), settings={"kerf_mode": "auto"}), "settings.kerf_mode"),
+            (dict(_material(), specs={"Density": {"value": 1.0, "unit": "g_per_cm3"}}), "specs.Density"),
+            (dict(_material(), specs={"pi": {"value": 1.0, "unit": "ratio"}}), "specs.pi"),
+            (dict(_material(), specs={"d": {"value": True, "unit": "mm"}}), "specs.d.value"),
+            (dict(_material(), specs={"d": {"value": 1.0, "unit": "N_mm_per"}}), "specs.d.unit"),
+            (dict(_material(), status="rule_of_thumb"), "status: must be one of"),
+            (dict(_supplier(), rules={"r": {"value": 1.0, "unit": "mm", "comparator": ">", "severity": "blocker",
+                                            "description": "x"}}), "rules.r.comparator"),
+            (dict(_supplier(), rules={"r": {"value": 1.0, "unit": "mm", "comparator": ">=", "severity": "blocker",
+                                            "description": "x", "process": "fdm"}}), "rules.r.process"),
+            (dict(_supplier(), envelope_max_mm={"fdm": {"x": 1.0}}), "envelope_max_mm.fdm"),
+        ]
+        for record, fragment in other:
+            with self.subTest(fragment=fragment):
+                self._assert_record_error(record, fragment)
+
+    def test_tc16_parts_dims_joints_and_keepouts(self) -> None:
+        self.assertEqual(library_store.validate_record(_part()), [])
+
+        def mutated(mutate) -> Dict[str, object]:
+            record = _part()
+            mutate(record)
+            return record
+
+        cases = [
+            (mutated(lambda r: r.pop("max_dims_mm")), "missing keys ['max_dims_mm']"),
+            (mutated(lambda r: r["max_dims_mm"].pop("z")), "max_dims_mm: missing keys ['z']"),
+            (mutated(lambda r: r["max_dims_mm"].update(x=0.0)), "max_dims_mm.x"),
+            (mutated(lambda r: r["joints"][0].update(axis=[0.0, 0.0, 0.0])), "joints[0].axis: must be a unit vector"),
+            (mutated(lambda r: r["joints"][0].update(axis=[0.0, 0.0, 2.0])), "joints[0].axis: must be a unit vector"),
+            (mutated(lambda r: r["joints"][0].update(kind="ball")), "joints[0].kind"),
+            (mutated(lambda r: r["joints"][0].update(limits=[10.0, -10.0])), "joints[0].limits"),
+            (mutated(lambda r: r["joints"].append(dict(r["joints"][0]))), "joints[1].id: 'mount' is already used"),
+            (mutated(lambda r: r["keepouts"][1].pop("direction")), "keepouts[1]: missing keys ['direction']"),
+            (mutated(lambda r: r["keepouts"][1].update(direction=[0.0, 0.0, 0.0])), "keepouts[1].direction"),
+            (mutated(lambda r: r["keepouts"][0].update(kind="heat_zone")), "keepouts[0].kind"),
+            (mutated(lambda r: r["keepouts"][0].update(direction=[1.0, 0.0, 0.0])),
+             "keepouts[0]: unknown keys ['direction']"),
+            (mutated(lambda r: r["keepouts"][0].update(size_mm=[1.0, 0.0, 1.0])), "keepouts[0].size_mm"),
+            (mutated(lambda r: r["keepouts"][2].pop("diameter_mm")), "keepouts[2]: missing keys ['diameter_mm']"),
+            (mutated(lambda r: r["keepouts"][2].update(size_mm=[1.0, 1.0, 1.0])),
+             "keepouts[2]: unknown keys ['size_mm']"),
+            (mutated(lambda r: r.update(part_number="")), "part_number"),
+        ]
+        for record, fragment in cases:
+            with self.subTest(fragment=fragment):
+                self._assert_record_error(record, fragment)
+
+    def test_tc17_coupons_csv_bom_idempotent_history_and_unknown_target(self) -> None:
+        self._put("machines", _laser_machine())
+        path = library_store.record_path(self.library, "machines", "xtool_s1")
+        csv_path = self.base / "coupons.csv"
+        row_a = _coupon_line("kerf_2026-12-02", "machines", "xtool_s1", "kerf", ["0.18", "0.19", "0.20"], "",
+                             "2026-12-02")
+        csv_path.write_bytes(("﻿" + COUPON_HEADER + "\r\n" + row_a + "\r\n").encode("utf-8"))
+
+        first = library_store.record_coupon_measurements(self.library, csv_path, now=NOW)
+        self.assertEqual([o.action for o in first], ["updated"])
+        stored = json.loads(path.read_text(encoding="utf-8"))
+        kerf = stored["specs"]["kerf"]
+        self.assertEqual(kerf["value"], 0.19)
+        self.assertEqual(kerf["status"], "measured")
+        self.assertEqual(kerf["label"], "Kerf width")
+        self.assertEqual(kerf["measurement_meta"]["samples"], [0.18, 0.19, 0.2])
+        self.assertEqual(kerf["source"]["citation"], "coupons.csv#kerf_2026-12-02")
+        self.assertEqual(len(stored["measurement_history"]), 1)
+        self.assertEqual(stored["measurement_history"][0]["spec"]["value"], 0.15)
+        snapshot_bytes = path.read_bytes()
+
+        second = library_store.record_coupon_measurements(self.library, csv_path, now="2026-12-09T00:00:00Z")
+        self.assertEqual([o.action for o in second], ["unchanged"])
+        self.assertEqual(path.read_bytes(), snapshot_bytes)
+
+        row_b = _coupon_line("kerf_2026-12-05", "machines", "xtool_s1", "kerf", ["0.21", "0.22", "0.22"], "0.22",
+                             "2026-12-05")
+        row_c = _coupon_line("comb_2026-12-05", "machines", "xtool_s1", "slot_fit", ["0.05", "0.06", "0.05"], "",
+                             "2026-12-05")
+        with open(csv_path, "a", encoding="utf-8", newline="") as fh:
+            fh.write(row_b + "\r\n" + row_c + "\r\n")
+        third = library_store.record_coupon_measurements(self.library, csv_path, now="2026-12-10T00:00:00Z")
+        self.assertEqual([o.action for o in third], ["unchanged", "updated", "added"])
+        stored = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(stored["specs"]["kerf"]["value"], 0.22)
+        self.assertEqual(stored["specs"]["slot_fit"]["value"], 0.0533)
+        self.assertEqual([e["spec"]["value"] for e in stored["measurement_history"]], [0.15, 0.19])
+        self.assertEqual(stored["updated_at"], "2026-12-10T00:00:00Z")
+
+        fourth = library_store.record_coupon_measurements(self.library, csv_path, now="2026-12-11T00:00:00Z")
+        self.assertEqual([o.action for o in fourth], ["already_in_history", "unchanged", "unchanged"])
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), stored)
+
+        before = path.read_bytes()
+        bad_csv = self.base / "bad.csv"
+        bad_row = _coupon_line("kerf_x", "machines", "no_such_laser", "kerf", ["0.2", "0.2", "0.2"], "", "2026-12-06")
+        bad_csv.write_text(COUPON_HEADER + "\n" + row_b + "\n" + bad_row + "\n", encoding="utf-8")
+        res = self._cli("record", "--coupons-csv", str(bad_csv), "--json")
+        self.assertEqual(res.returncode, 1, res.stderr + res.stdout)
+        self.assertIn("no_such_laser", json.loads(res.stdout)["error"])
+        self.assertEqual(path.read_bytes(), before)
+        self.assertFalse((self.library / "machines" / "no_such_laser.json").exists())
+
+    def test_tc18_fab_snapshot_is_self_contained(self) -> None:
+        self._put("machines", _fdm_machine())
+        self._put("materials", _material())
+        self._put("suppliers", _supplier())
+        snap = library_store.snapshot_fab_entries(
+            self.library, machine_id="bambu_p1s", material_id="petg_generic", supplier_id="jlccnc")
+        fab = snap.fab
+        self.assertEqual(sorted(fab), ["clr_fit", "density", "k_factor", "min_wall", "nozzle_d"])
+
+        clr = fab["clr_fit"]
+        self.assertEqual(clr["status"], "measured")
+        self.assertEqual(clr["label"], "Locating fit clearance")
+        self.assertEqual(clr["label_ja"], "位置決めはめあいクリアランス")
+        self.assertEqual(clr["tolerance"], {"kind": "sym", "tol": 0.03})
+        self.assertEqual(clr["basis"], "machines/bambu_p1s: coupons.csv#fit_m3_2026-12-01")
+        self.assertEqual(clr["source_ref"], {
+            "library_kind": "machines", "library_id": "bambu_p1s", "citation": "coupons.csv#fit_m3_2026-12-01",
+            "recorded_at": "2026-12-01", "instrument": "Digital caliper 0.01 mm", "sample_count": 3,
+            "conditions": "PETG, 0.2 mm layer, 23 C"})
+        self.assertEqual(fab["nozzle_d"]["status"], "supplier")
+        self.assertEqual(fab["nozzle_d"]["source_ref"]["version_or_year"], "2024")
+        self.assertEqual(fab["density"]["label"], "Density")
+        self.assertEqual(fab["density"]["unit"], "g_per_cm3")
+        self.assertEqual(fab["density"]["basis"], "materials/petg_generic: Vendor datasheet, Table 2")
+        self.assertEqual(fab["k_factor"]["status"], "standard")
+        self.assertEqual(fab["min_wall"]["value"], 1.2)
+        self.assertEqual(fab["min_wall"]["source_ref"]["library_kind"], "materials")
+        conflicts = {c["key"]: c for c in snap.conflicts}
+        self.assertEqual(conflicts["clr_fit"]["chosen"]["from"], "machines/bambu_p1s")
+        self.assertEqual([d["from"] for d in conflicts["clr_fit"]["dropped"]],
+                         ["materials/petg_generic", "suppliers/jlccnc"])
+        self.assertEqual(conflicts["min_wall"]["chosen"]["from"], "materials/petg_generic")
+
+        doc = _doc(
+            {
+                "pin_d": _item(3.0, tolerance={"kind": "sym", "tol": 0.02}),
+                "hole_d": _item(expr="pin_d + 2 * clr_fit + nozzle_d * 0"),
+            },
+            fab=fab,
+            stacks=[{"id": "fit", "label": "Pin fit", "basis": "b", "min_req": 0.0,
+                     "terms": [{"param": "clr_fit", "sign": 1, "scale": 2.0}]}],
+        )
+        self.assertEqual(validate_params_doc(doc), [])
+        project = self.base / "project" / "params"
+        project.mkdir(parents=True)
+        _write_json(project, "v01.json", doc)
+        out = self.base / "project" / "fab_snapshot.json"
+        res = self._cli("snapshot-fab", "--machine", "bambu_p1s", "--material", "petg_generic",
+                        "--supplier", "jlccnc", "--out", str(out), "--json")
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertEqual(json.loads(out.read_text(encoding="utf-8")), fab)
+        again = self._cli("snapshot-fab", "--machine", "bambu_p1s", "--out", str(out))
+        self.assertEqual(again.returncode, 1)
+
+        with_library = evaluate_params(load_params_doc(project / "v01.json"))
+        for key in ("clr_fit", "nozzle_d", "density", "k_factor", "min_wall"):
+            origin = fab[key]["source_ref"]
+            spec = library_store.load_record(self.library, origin["library_kind"], origin["library_id"])["specs"][key]
+            with self.subTest(key=key):
+                self.assertEqual(fab[key]["value"], spec["value"])
+                self.assertEqual(fab[key].get("tolerance"), spec.get("tolerance"))
+        shutil.rmtree(self.mnx_home)
+        empty_home = self.base / "empty_mnx"
+        empty_home.mkdir()
+        old = os.environ.get("MNX_HOME")
+        os.environ["MNX_HOME"] = str(empty_home)
+        try:
+            evaluated = evaluate_params(load_params_doc(project / "v01.json"))
+        finally:
+            if old is None:
+                os.environ.pop("MNX_HOME", None)
+            else:
+                os.environ["MNX_HOME"] = old
+        self.assertEqual(dict(evaluated.values), dict(with_library.values))
+        self.assertEqual(evaluated.tolerance_stacks, with_library.tolerance_stacks)
+        self.assertEqual(evaluated.P.clr_fit, 0.2)
+        self.assertEqual(evaluated.P.density, 1.27)
+        self.assertLessEqual(abs(evaluated.P.hole_d - 3.4), TOL)
+        stack = evaluated.tolerance_stacks[0]
+        self.assertLessEqual(abs(stack.g_min - 0.34), TOL)
+        self.assertLessEqual(abs(stack.g_max - 0.46), TOL)
+        self.assertEqual(check_k7(load_params_doc(project / "v01.json")), [])
+
+    def test_tc19_path_boundary_and_lock_timeout(self) -> None:
+        res = self._cli("list", "--json", extra_env={"MNX_HOME": "~/.monozukuri"})
+        self.assertEqual(res.returncode, 1, res.stderr + res.stdout)
+        self.assertIn("monozukuri", json.loads(res.stdout)["error"])
+        self.assertFalse((self.home / ".monozukuri").exists())
+
+        record_file = self.base / "p1s.json"
+        record_file.write_text(json.dumps(_fdm_machine()), encoding="utf-8")
+        lock = env_setup.SetupFileLock(self.library / ".library.lock", self.library / ".library.lock.info.json",
+                                       timeout_sec=5.0)
+        with lock:
+            started = time.monotonic()
+            res = self._cli("put", "machines", str(record_file), "--lock-timeout", "0.2", "--json")
+            elapsed = time.monotonic() - started
+        self.assertEqual(res.returncode, 11, res.stderr + res.stdout)
+        self.assertLess(elapsed, 10.0)
+        self.assertFalse((self.library / "machines" / "bambu_p1s.json").exists())
+        self.assertEqual(self._cli("put", "machines", str(record_file)).returncode, 0)
+
+    def test_cli_library_side_exit_codes_and_rogue_pythonpath(self) -> None:
+        good = self.base / "petg.json"
+        good.write_text(json.dumps(_material()), encoding="utf-8")
+        bad = self.base / "bad.json"
+        bad.write_text(json.dumps(dict(_material(), id="aux")), encoding="utf-8")
+        rogue = self.base / "rogue" / "mnx_core"
+        rogue.mkdir(parents=True)
+        (rogue / "__init__.py").write_text("raise SystemExit(99)\n", encoding="utf-8")
+        poisoned = {"PYTHONPATH": f"{rogue.parent}{os.pathsep}{PLUGIN_PYTHON_DIR}"}
+        cases = [
+            (("put", "materials", str(good), "--json"), 0),
+            (("put", "materials", str(good), "--json"), 1),
+            (("put", "materials", str(good), "--overwrite", "--json"), 0),
+            (("list", "--json"), 0),
+            (("list", "--kind", "materials", "--json"), 0),
+            (("show", "materials", "petg_generic", "--json"), 0),
+            (("show", "materials", "missing", "--json"), 1),
+            (("validate", str(good), "--json"), 0),
+            (("validate", str(bad), "--json"), 1),
+            (("validate", str(good), "--kind", "machines", "--json"), 1),
+            (("snapshot-fab", "--material", "petg_generic", "--json"), 0),
+            (("snapshot-fab", "--json"), 2),
+            (("put", "tools", str(good)), 2),
+            (("put", "materials", str(good), "--lock-timeout", "0"), 2),
+            (("put", "materials", str(good), "--lock-timeout", "nan"), 2),
+            (("record", "--json"), 2),
+            (("frobnicate",), 2),
+        ]
+        for args, code in cases:
+            with self.subTest(args=args):
+                res = self._cli(*args, extra_env=poisoned)
+                self.assertEqual(res.returncode, code, res.stderr + res.stdout)
+                if "--json" in args and code != 2:
+                    self.assertEqual(json.loads(res.stdout)["ok"], code == 0)
+        listed = json.loads(self._cli("list", "--json").stdout)["records"]
+        self.assertEqual([(r["kind"], r["id"], r["valid"]) for r in listed], [("materials", "petg_generic", True)])
+        broken = self.library / "materials" / "broken.json"
+        broken.write_text('{"id": 1, "id": 2}', encoding="utf-8")
+        listed = json.loads(self._cli("list", "--json").stdout)["records"]
+        self.assertEqual([(r["id"], r["valid"]) for r in listed], [("broken", False), ("petg_generic", True)])
+        self.assertEqual(self._cli("validate", str(broken)).returncode, 1)
+
+    def test_library_validation_never_raises_on_odd_json_values(self) -> None:
+        odd_values: List[object] = [[], {}, True, None, "", "x", 10 ** 400, -1, 0, [1.0, 2.0, 3.0]]
+        for factory in (_fdm_machine, _laser_machine, _material, _part, _supplier):
+            base = factory()
+            paths: List[List[object]] = [[k] for k in base]
+            for key in ("specs", "envelope_mm", "max_dims_mm", "envelope_max_mm", "rules", "source"):
+                if isinstance(base.get(key), dict):
+                    for sub in base[key]:
+                        paths.append([key, sub])
+            for list_key in ("joints", "keepouts"):
+                for i, entry in enumerate(base.get(list_key, [])):
+                    for sub in entry:
+                        paths.append([list_key, i, sub])
+            for path in paths:
+                for odd in odd_values:
+                    record = copy.deepcopy(base)
+                    target = record
+                    for step in path[:-1]:
+                        target = target[step]
+                    target[path[-1]] = odd
+                    with self.subTest(record=base["id"], path=path, odd=odd):
+                        self.assertIsInstance(library_store.validate_record(record), list)
+
+    def test_fab_snapshot_rejects_same_key_with_different_units(self) -> None:
+        material = _material()
+        material["specs"]["k_factor"] = {"value": 44.0, "unit": "pct"}
+        with self.assertRaises(library_store.LibraryValidationError) as ctx:
+            library_store.build_fab_entries([("materials", material), ("suppliers", _supplier())])
+        self.assertTrue(any("k_factor" in e and "pct" in e and "ratio" in e for e in ctx.exception.errors),
+                        ctx.exception.errors)
+
+    def test_review_repro_os_errors_become_json_errors(self) -> None:
+        self.library.mkdir(parents=True)
+        (self.library / "machines").write_text("not a directory", encoding="utf-8")
+        record_file = self.base / "p1s.json"
+        record_file.write_text(json.dumps(_fdm_machine()), encoding="utf-8")
+        res = self._cli("put", "machines", str(record_file), "--json")
+        self.assertEqual(res.returncode, 1, res.stderr + res.stdout)
+        self.assertFalse(json.loads(res.stdout)["ok"])
+        self._put("materials", _material())
+        blocker = self.base / "blocker"
+        blocker.write_text("x", encoding="utf-8")
+        res = self._cli("snapshot-fab", "--material", "petg_generic", "--out", str(blocker / "fab.json"), "--json")
+        self.assertEqual(res.returncode, 1, res.stderr + res.stdout)
+        self.assertFalse(json.loads(res.stdout)["ok"])
+
+    def test_review_repro_validate_draft_matches_put(self) -> None:
+        for updated_at in ("missing", "yesterday"):
+            draft = _material()
+            if updated_at == "missing":
+                del draft["updated_at"]
+            else:
+                draft["updated_at"] = updated_at
+            path = self.base / f"draft_{updated_at}.json"
+            path.write_text(json.dumps(draft), encoding="utf-8")
+            with self.subTest(updated_at=updated_at):
+                self.assertEqual(self._cli("validate", str(path)).returncode, 0)
+                self.assertEqual(self._cli("put", "materials", str(path), "--overwrite").returncode, 0)
+        stored = library_store.record_path(self.library, "materials", "petg_generic")
+        record = json.loads(stored.read_text(encoding="utf-8"))
+        del record["updated_at"]
+        stored.write_text(json.dumps(record), encoding="utf-8")
+        res = self._cli("validate", str(stored), "--json")
+        self.assertEqual(res.returncode, 1)
+        self.assertTrue(any("updated_at" in e for e in json.loads(res.stdout)["errors"]))
+
+    def test_review_repro_csv_blank_rows_and_empty_header_columns(self) -> None:
+        self._put("machines", _laser_machine())
+        row = _coupon_line("kerf_2026-12-02", "machines", "xtool_s1", "kerf", ["0.18", "0.19", "0.20"], "",
+                           "2026-12-02")
+        width = len(library_store.COUPON_CSV_HEADERS) + 2
+        text = COUPON_HEADER + ",,\r\n" + row + ",,\r\n" + "," * (width - 1) + "\r\n" + " , ,\r\n"
+        csv_path = self.base / "coupons.csv"
+        csv_path.write_bytes(("﻿" + text).encode("utf-8"))
+        outcomes = library_store.record_coupon_measurements(self.library, csv_path, now=NOW)
+        self.assertEqual([o.action for o in outcomes], ["updated"])
+
+    def test_review_repro_csv_numbers_are_ascii_decimal_only(self) -> None:
+        self._put("machines", _laser_machine())
+        for raw in ("1_0", "０.２", "0x10", "1,5", "infinity"):
+            bad = self.base / "bad.csv"
+            bad.write_text(COUPON_HEADER + "\n" + _coupon_line(
+                "k", "machines", "xtool_s1", "kerf", [raw, "0.2", "0.2"], "", "2026-12-20") + "\n", encoding="utf-8")
+            with self.subTest(raw=raw):
+                with self.assertRaises(library_store.LibraryValidationError) as ctx:
+                    library_store.record_coupon_measurements(self.library, bad, now=NOW)
+                self.assertTrue(any(".m1" in e for e in ctx.exception.errors), ctx.exception.errors)
+        ok = self.base / "ok.csv"
+        ok.write_text(COUPON_HEADER + "\n" + _coupon_line(
+            "k", "machines", "xtool_s1", "kerf", [" 2e-1 ", "+0.20", ".2"], "", "2026-12-20") + "\n", encoding="utf-8")
+        self.assertEqual([o.value for o in library_store.record_coupon_measurements(self.library, ok, now=NOW)], [0.2])
+
+    def test_review_repro_bounds_tolerance_violation_names_the_csv_line(self) -> None:
+        machine = _laser_machine()
+        machine["specs"]["kerf"]["tolerance"] = {"kind": "bounds", "min": 0.1, "max": 0.2}
+        self._put("machines", machine)
+        csv_path = self.base / "coupons.csv"
+        csv_path.write_text(COUPON_HEADER + "\n" + _coupon_line(
+            "kerf_x", "machines", "xtool_s1", "kerf", ["0.25"] * 3, "", "2026-12-20") + "\n", encoding="utf-8")
+        with self.assertRaises(library_store.LibraryValidationError) as ctx:
+            library_store.record_coupon_measurements(self.library, csv_path, now=NOW)
+        self.assertTrue(any("line 2" in e and "tolerance" in e for e in ctx.exception.errors), ctx.exception.errors)
+
+    def test_review_repro_validate_checks_placement_inside_library(self) -> None:
+        self._put("materials", _material())
+        stored = library_store.record_path(self.library, "materials", "petg_generic")
+        wrong_dir = self.library / "machines" / "petg_generic.json"
+        wrong_dir.parent.mkdir(parents=True)
+        shutil.copy(stored, wrong_dir)
+        wrong_name = self.library / "materials" / "petg_copy.json"
+        shutil.copy(stored, wrong_name)
+        for path, fragment in ((wrong_dir, "must be stored under"), (wrong_name, "does not match the file name")):
+            with self.subTest(path=path.name, fragment=fragment):
+                res = self._cli("validate", str(path), "--json")
+                self.assertEqual(res.returncode, 1, res.stdout)
+                self.assertTrue(any(fragment in e for e in json.loads(res.stdout)["errors"]), res.stdout)
+        listed = {(r["kind"], r["id"]): r["valid"] for r in json.loads(self._cli("list", "--json").stdout)["records"]}
+        self.assertEqual(listed, {("machines", "petg_generic"): False, ("materials", "petg_copy"): False,
+                                  ("materials", "petg_generic"): True})
+
+    def test_review_repro_symlink_escape_is_refused(self) -> None:
+        outside = self.base / "outside"
+        outside.mkdir()
+        self.library.mkdir(parents=True)
+        (self.library / "machines").symlink_to(outside, target_is_directory=True)
+        record_file = self.base / "p1s.json"
+        record_file.write_text(json.dumps(_fdm_machine()), encoding="utf-8")
+        self.assertEqual(self._cli("put", "machines", str(record_file)).returncode, 1)
+        self.assertEqual(list(outside.iterdir()), [])
+        self.assertEqual(self._cli("list").returncode, 1)
+        (self.library / "machines").unlink()
+
+        self._put("materials", _material())
+        evil = dict(_material(), id="evil")
+        target = outside / "evil.json"
+        target.write_text(json.dumps(evil), encoding="utf-8")
+        (self.library / "materials" / "evil.json").symlink_to(target)
+        listed = {r["id"]: r for r in json.loads(self._cli("list", "--json").stdout)["records"]}
+        self.assertFalse(listed["evil"]["valid"])
+        self.assertTrue(any("outside the library" in e for e in listed["evil"]["errors"]))
+        self.assertEqual(self._cli("show", "materials", "evil").returncode, 1)
+        draft = self.base / "evil.json"
+        draft.write_text(json.dumps(dict(evil, name="Changed")), encoding="utf-8")
+        before = target.read_bytes()
+        self.assertEqual(self._cli("put", "materials", str(draft), "--overwrite").returncode, 1)
+        self.assertEqual(target.read_bytes(), before)
+
+    def test_review_repro_record_cli_success_and_lock_timeout(self) -> None:
+        self._put("machines", _laser_machine())
+        path = library_store.record_path(self.library, "machines", "xtool_s1")
+        csv_path = self.base / "coupons.csv"
+        csv_path.write_text(COUPON_HEADER + "\n" + _coupon_line(
+            "kerf_2026-12-02", "machines", "xtool_s1", "kerf", ["0.18", "0.19", "0.20"], "", "2026-12-02") + "\n",
+            encoding="utf-8")
+        newer = self.base / "newer.csv"
+        newer.write_text(COUPON_HEADER + "\n" + _coupon_line(
+            "kerf_2026-12-03", "machines", "xtool_s1", "kerf", ["0.2", "0.2", "0.2"], "", "2026-12-03") + "\n",
+            encoding="utf-8")
+        res = self._cli("record", "--coupons-csv", str(csv_path), "--json")
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertEqual([r["action"] for r in json.loads(res.stdout)["rows"]], ["updated"])
+        before = path.read_bytes()
+        with env_setup.SetupFileLock(self.library / ".library.lock", self.library / ".library.lock.info.json",
+                                     timeout_sec=5.0):
+            res = self._cli("record", "--coupons-csv", str(newer), "--lock-timeout", "0.2", "--json")
+        self.assertEqual(res.returncode, 11, res.stderr + res.stdout)
+        self.assertEqual(path.read_bytes(), before)
+
+    def test_review_repro_meta_samples_and_history_entries(self) -> None:
+        bad_samples = _fdm_machine()
+        bad_samples["specs"]["clr_fit"]["measurement_meta"]["samples"] = [0.2, 0.2]
+        self._assert_record_error(bad_samples, "samples: has 2 values but sample_count is 3")
+        entry = {"param_key": "kerf", "archived_at": NOW,
+                 "spec": {"value": 0.14, "unit": "mm", "status": "measured", "source": _src(),
+                          "measurement_meta": _meta()}}
+        self.assertEqual(library_store.validate_record(dict(_laser_machine(), measurement_history=[entry])), [])
+        broken = [
+            (dict(entry, archived_at="2026-12-08"), "archived_at"),
+            (dict(entry, extra=1), "unknown keys ['extra']"),
+            (dict(entry, param_key="Kerf"), "param_key"),
+            (dict(entry, spec={k: v for k, v in entry["spec"].items() if k != "status"}),
+             "status: is required here"),
+            (dict(entry, spec={k: v for k, v in entry["spec"].items() if k != "measurement_meta"}),
+             "'measurement_meta' is required"),
+            (dict(entry, spec={k: v for k, v in entry["spec"].items() if k != "source"}),
+             "source: is required here"),
+        ]
+        for bad_entry, fragment in broken:
+            with self.subTest(fragment=fragment):
+                self._assert_record_error(dict(_laser_machine(), measurement_history=[bad_entry]), fragment)
+        too_many = [copy.deepcopy(entry) for _ in range(library_store.MAX_HISTORY_PER_KEY + 1)]
+        self._assert_record_error(dict(_laser_machine(), measurement_history=too_many), "at most 20")
+        self.assertEqual(library_store.validate_record(
+            dict(_laser_machine(), measurement_history=too_many[:library_store.MAX_HISTORY_PER_KEY])), [])
+
+    def test_review_repro_nested_odd_values_never_raise(self) -> None:
+        odd_values: List[object] = [[], {}, True, None, "", 10 ** 400, -1, [1.0, 2.0, 3.0], {"kind": []}]
+        base = _fdm_machine()
+        base["measurement_history"] = [{"param_key": "clr_fit", "archived_at": NOW,
+                                        "spec": copy.deepcopy(base["specs"]["clr_fit"])}]
+        containers: List[List[object]] = [
+            ["specs", "clr_fit"], ["specs", "clr_fit", "tolerance"], ["specs", "clr_fit", "measurement_meta"],
+            ["specs", "clr_fit", "source"], ["measurement_history", 0], ["measurement_history", 0, "spec"],
+            ["measurement_history", 0, "spec", "measurement_meta"],
+        ]
+        for container in containers:
+            target = base
+            for step in container:
+                target = target[step]
+            for key in list(target) + ["unexpected"]:
+                for odd in odd_values:
+                    record = copy.deepcopy(base)
+                    node = record
+                    for step in container:
+                        node = node[step]
+                    node[key] = odd
+                    with self.subTest(path=container + [key], odd=odd):
+                        self.assertIsInstance(library_store.validate_record(record), list)
+        for odd in odd_values:
+            with self.subTest(history=odd):
+                self.assertIsInstance(library_store.validate_record(dict(base, measurement_history=[odd])), list)
+
+    def test_review_repro_snapshot_from_record_level_measurement(self) -> None:
+        snap = library_store.build_fab_entries([("machines", _laser_machine())])
+        kerf = snap.fab["kerf"]
+        self.assertEqual(kerf["status"], "measured")
+        self.assertEqual(kerf["source_ref"]["instrument"], "Digital caliper 0.01 mm")
+        self.assertEqual(kerf["source_ref"]["recorded_at"], "2026-12-01")
+        self.assertEqual(validate_params_doc(_doc({"slot_w": _item(expr="3.0 - kerf")}, fab=snap.fab)), [])
+
+    def test_review2_repro_symlinked_record_in_library_is_checked_as_stored(self) -> None:
+        self._put("materials", _material())
+        outside = self.base / "outside"
+        outside.mkdir()
+        target = outside / "evil.json"
+        target.write_text(json.dumps(dict(_material(), id="evil")), encoding="utf-8")
+        link = self.library / "materials" / "evil.json"
+        link.symlink_to(target)
+        self.assertTrue(library_store.is_library_location(link, self.library))
+        res = self._cli("validate", str(link), "--json")
+        self.assertEqual(res.returncode, 1, res.stdout)
+        self.assertTrue(any("outside the library" in e for e in json.loads(res.stdout)["errors"]), res.stdout)
+        linked_dir = self.library / "machines"
+        linked_dir.symlink_to(outside, target_is_directory=True)
+        (outside / "p1s.json").write_text(json.dumps(_fdm_machine()), encoding="utf-8")
+        self.assertTrue(library_store.is_library_location(linked_dir / "p1s.json", self.library))
+        self.assertEqual(self._cli("validate", str(linked_dir / "p1s.json")).returncode, 1)
+        self.assertFalse(library_store.is_library_location(target, self.library))
+        draft = self.base / "draft.json"
+        draft.write_text(json.dumps(_material()), encoding="utf-8")
+        res = self._cli("validate", str(draft))
+        self.assertEqual(res.returncode, 0)
+        self.assertIn("put input", res.stdout)
+
+    def test_review2_repro_csv_average_overflow_and_number_edges(self) -> None:
+        self._put("machines", _laser_machine())
+        cases = [
+            (["1e308", "1e308", "1e308"], "adopted_value"),
+            (["1e999", "0.2", "0.2"], ".m1"),
+        ]
+        for samples, fragment in cases:
+            bad = self.base / "bad.csv"
+            bad.write_text(COUPON_HEADER + "\n" + _coupon_line(
+                "k", "machines", "xtool_s1", "kerf", samples, "", "2026-12-20") + "\n", encoding="utf-8")
+            with self.subTest(samples=samples):
+                with self.assertRaises(library_store.LibraryValidationError) as ctx:
+                    library_store.record_coupon_measurements(self.library, bad, now=NOW)
+                self.assertTrue(any("line 2" in e and fragment in e for e in ctx.exception.errors),
+                                ctx.exception.errors)
+        ok = self.base / "ok.csv"
+        ok.write_text(COUPON_HEADER + "\n" + _coupon_line(
+            "k", "machines", "xtool_s1", "kerf", ["2.", "-0.0", "1e-3"], "", "2026-12-21") + "\n", encoding="utf-8")
+        self.assertEqual([o.value for o in library_store.record_coupon_measurements(self.library, ok, now=NOW)],
+                         [0.667])
+        trailing = self.base / "trailing.csv"
+        trailing.write_text(COUPON_HEADER + "\n" + "," * len(library_store.COUPON_CSV_HEADERS) + "x\n",
+                            encoding="utf-8")
+        with self.assertRaises(library_store.LibraryValidationError) as ctx:
+            library_store.record_coupon_measurements(self.library, trailing, now=NOW)
+        self.assertTrue(any("more cells than headers" in e for e in ctx.exception.errors), ctx.exception.errors)
+
+    def test_review3_repro_sum_overflow_message_and_path_spellings(self) -> None:
+        self._put("machines", _laser_machine())
+        bad = self.base / "bad.csv"
+        bad.write_text(COUPON_HEADER + "\n" + _coupon_line(
+            "k", "machines", "xtool_s1", "kerf", ["1e308", "1e308", "-1e308"], "", "2026-12-20") + "\n",
+            encoding="utf-8")
+        with self.assertRaises(library_store.LibraryValidationError) as ctx:
+            library_store.record_coupon_measurements(self.library, bad, now=NOW)
+        self.assertTrue(any("line 2" in e and "m1 + m2 + m3" in e for e in ctx.exception.errors),
+                        ctx.exception.errors)
+
+        self._put("materials", _material())
+        link = self.base / "link"
+        link.symlink_to(self.library / "materials", target_is_directory=True)
+        res = self._cli("validate", str(link / "petg_generic.json"), "--json")
+        self.assertEqual(res.returncode, 0, res.stdout)
+        self.assertEqual(json.loads(res.stdout)["checked_as"], "stored record")
+
+        if not (self.mnx_home / "LIBRARY").exists():
+            self.skipTest("file system is case-sensitive")
+        stored = library_store.record_path(self.library, "materials", "petg_generic")
+        record = json.loads(stored.read_text(encoding="utf-8"))
+        del record["updated_at"]
+        stored.write_text(json.dumps(record), encoding="utf-8")
+        variant = self.mnx_home / "LIBRARY" / "Materials" / "petg_generic.json"
+        res = self._cli("validate", str(variant), "--json")
+        self.assertEqual(res.returncode, 1, res.stdout)
+        report = json.loads(res.stdout)
+        self.assertEqual(report["checked_as"], "stored record")
+        self.assertEqual([e for e in report["errors"] if "updated_at" not in e], [])
+
+    def test_review4_repro_alias_file_names_are_not_stored_records(self) -> None:
+        self._put("materials", _material())
+        real = library_store.record_path(self.library, "materials", "petg_generic")
+        sym_alias = self.library / "materials" / "copy.json"
+        sym_alias.symlink_to(real)
+        hard_alias = self.library / "materials" / "hard.json"
+        os.link(real, hard_alias)
+        for alias in (sym_alias, hard_alias):
+            with self.subTest(alias=alias.name):
+                res = self._cli("validate", str(alias), "--json")
+                self.assertEqual(res.returncode, 1, res.stdout)
+                self.assertTrue(any("does not match the file name" in e for e in json.loads(res.stdout)["errors"]))
+        listed = {r["id"]: r["valid"] for r in json.loads(self._cli("list", "--json").stdout)["records"]}
+        self.assertEqual(listed, {"copy": False, "hard": False, "petg_generic": True})
+
+    def test_review5_repro_file_name_must_be_spelled_exactly(self) -> None:
+        self._put("materials", _material())
+        real = library_store.record_path(self.library, "materials", "petg_generic")
+        if (self.library / "MATERIALS").exists():
+            variant = self.library / "materials" / "PETG_GENERIC.json"
+        else:
+            variant = self.library / "materials" / "Petg_Generic.json"
+            os.link(real, variant)
+        res = self._cli("validate", str(variant), "--json")
+        self.assertEqual(res.returncode, 1, res.stdout)
+        self.assertTrue(any("does not match the file name" in e for e in json.loads(res.stdout)["errors"]))
+        listed = {r["id"]: r["valid"] for r in json.loads(self._cli("list", "--json").stdout)["records"]}
+        self.assertTrue(listed.pop("petg_generic"))
+        self.assertFalse(any(listed.values()))
+
+        stray = self.library / "materials" / "stray.JSON"
+        stray.write_text(json.dumps(dict(_material(), id="stray")), encoding="utf-8")
+        listed = {r["id"]: r for r in json.loads(self._cli("list", "--json").stdout)["records"]}
+        self.assertIn("stray", listed)
+        self.assertFalse(listed["stray"]["valid"])
+        self.assertTrue(any("does not match the file name" in e for e in listed["stray"]["errors"]))
+        self.assertEqual(self._cli("validate", str(stray)).returncode, 1)
+
+    def test_review6_unreadable_kind_folder_is_a_reported_error(self) -> None:
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            self.skipTest("root ignores folder permissions")
+        self._put("materials", _material())
+        folder = self.library / "materials"
+        folder.chmod(0)
+        try:
+            res = self._cli("list", "--json")
+        finally:
+            folder.chmod(0o755)
+        self.assertEqual(res.returncode, 1, res.stderr + res.stdout)
+        self.assertFalse(json.loads(res.stdout)["ok"])
+        self.assertNotIn("Traceback", res.stderr)
+
+    def test_coupon_history_cap_older_rows_and_unit_mismatch(self) -> None:
+        self._put("machines", _laser_machine())
+        path = library_store.record_path(self.library, "machines", "xtool_s1")
+        lines = [COUPON_HEADER]
+        for day in range(1, 26):
+            value = f"{0.1 + day / 1000:.3f}"
+            lines.append(_coupon_line(f"kerf_{day:02d}", "machines", "xtool_s1", "kerf", [value] * 3, value,
+                                      f"2026-12-{day + 1:02d}"))
+        csv_path = self.base / "coupons.csv"
+        csv_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        library_store.record_coupon_measurements(self.library, csv_path, now=NOW)
+        stored = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(stored["specs"]["kerf"]["value"], 0.125)
+        history = stored["measurement_history"]
+        self.assertEqual(len(history), library_store.MAX_HISTORY_PER_KEY)
+        self.assertEqual(history[-1]["spec"]["value"], 0.124)
+        rerun = library_store.record_coupon_measurements(self.library, csv_path, now="2026-12-09T00:00:00Z")
+        self.assertEqual(rerun[0].action, "older_than_current")
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), stored)
+
+        wrong_unit = self.base / "unit.csv"
+        wrong_unit.write_text(COUPON_HEADER + "\n" + _coupon_line(
+            "kerf_99", "machines", "xtool_s1", "kerf", ["0.2"] * 3, "", "2026-12-20", unit="deg") + "\n",
+            encoding="utf-8")
+        with self.assertRaises(library_store.LibraryValidationError):
+            library_store.record_coupon_measurements(self.library, wrong_unit, now=NOW)
+
+        broken_rows = [
+            (_coupon_line("k", "machines", "xtool_s1", "kerf", ["0.2", "abc", "0.2"], "", "2026-12-20"), ".m2"),
+            (_coupon_line("k", "machines", "xtool_s1", "kerf", ["0.2", "nan", "0.2"], "", "2026-12-20"), ".m2"),
+            (_coupon_line("k", "machines", "xtool_s1", "kerf", ["0.2", "", "0.2"], "", "2026-12-20"), "'m2' is empty"),
+            (_coupon_line("k", "machines", "xtool_s1", "Kerf", ["0.2"] * 3, "", "2026-12-20"), ".param_key"),
+            (_coupon_line("k", "machines", "xtool_s1", "kerf", ["0.2"] * 3, "", "2026-02-30"), ".measured_date"),
+            (_coupon_line("k", "tools", "xtool_s1", "kerf", ["0.2"] * 3, "", "2026-12-20"), ".target_kind"),
+            (_coupon_line("k", "machines", "xtool_s1", "kerf", ["0.2"] * 3, "", "2026-12-20") + ",extra",
+             "more cells than headers"),
+        ]
+        for row, fragment in broken_rows:
+            bad = self.base / "bad.csv"
+            bad.write_text(COUPON_HEADER + "\n" + row + "\n", encoding="utf-8")
+            with self.subTest(fragment=fragment):
+                with self.assertRaises(library_store.LibraryValidationError) as ctx:
+                    library_store.record_coupon_measurements(self.library, bad, now=NOW)
+                self.assertTrue(any(fragment in e for e in ctx.exception.errors), ctx.exception.errors)
+        missing_header = self.base / "header.csv"
+        missing_header.write_text("coupon_id,target_kind\nk,machines\n", encoding="utf-8")
+        with self.assertRaises(library_store.LibraryValidationError):
+            library_store.record_coupon_measurements(self.library, missing_header, now=NOW)
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), stored)
 
 
 if __name__ == "__main__":
