@@ -1,0 +1,22 @@
+from __future__ import annotations
+
+from typing import Tuple
+
+from mnx_core.checks_report import CheckerFn, CheckerSpec, register_checker
+
+from .checks_function_fastener_rot import check_k0, check_k3, check_k9_rot
+
+__all__ = ["PRO_CHECKERS", "register_pro_checkers"]
+
+PRO_CHECKERS: Tuple[Tuple[str, CheckerFn], ...] = (
+    ("K0", check_k0),
+    ("K3", check_k3),
+    ("K9-rot", check_k9_rot),
+)
+
+
+def register_pro_checkers() -> Tuple[CheckerSpec, ...]:
+    specs = tuple(CheckerSpec(check_id=check_id, tier="pro", runner=runner) for check_id, runner in PRO_CHECKERS)
+    for spec in specs:
+        register_checker(spec.check_id, spec.tier, spec.runner, requires_manifest=spec.requires_manifest)
+    return specs

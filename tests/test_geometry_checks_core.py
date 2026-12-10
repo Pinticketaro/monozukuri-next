@@ -4,7 +4,6 @@ from __future__ import annotations
 import ast
 import copy
 import dataclasses
-import functools
 import importlib.util
 import json
 import operator
@@ -38,22 +37,11 @@ from mnx_core import checks_report as cr
 from mnx_core.params_dag import CheckFinding
 
 import test_manifests as gate
+from cad_delegation import CadDelegation, main
 
-CAD_MODULES = ("build123d", "manifold3d", "trimesh", "networkx", "shapely", "scipy", "numpy")
-FORCE_DELEGATION_ENV = "MNX_TEST_FORCE_CAD_DELEGATION"
-VENV_PYTHON_ENV = "MNX_TEST_VENV_PYTHON"
-RUN_CAD_SUITE_FLAG = "--mnx-run-cad-suite"
-# 理由: venv の CAD テスト一式はこの Mac で 1 分ほどなので、遅いマシンでも打ち切られない上限にする
-CAD_SUITE_TIMEOUT_SEC = 1800
-
-
-def _has_cad() -> bool:
-    if os.environ.get(FORCE_DELEGATION_ENV) == "1":
-        return False
-    return all(importlib.util.find_spec(name) is not None for name in CAD_MODULES)
-
-
-HAS_CAD = _has_cad()
+CAD = CadDelegation(__file__)
+HAS_CAD = CAD.has_cad
+_cad_case = CAD.case
 
 if HAS_CAD:
     import manifold3d
@@ -63,69 +51,6 @@ if HAS_CAD:
 
     from mnx_core import checks_core as cc
     from mnx_core import geometry_io as gio
-
-
-def _clean_env(**extra: str) -> Dict[str, str]:
-    env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", FORCE_DELEGATION_ENV)}
-    env.update(extra)
-    return env
-
-
-def _venv_python() -> Optional[str]:
-    home = Path(os.environ.get("MNX_HOME") or Path.home() / ".monozukuri-next")
-    candidates = (
-        os.environ.get(VENV_PYTHON_ENV, ""),
-        str(home / "venv" / "bin" / "python"),
-        str(home / "venv" / "Scripts" / "python.exe"),
-    )
-    probe = "import " + ", ".join(CAD_MODULES)
-    for candidate in candidates:
-        if candidate and Path(candidate).is_file():
-            res = subprocess.run([candidate, "-I", "-c", probe], capture_output=True, timeout=300, env=_clean_env())
-            if res.returncode == 0:
-                return candidate
-    return None
-
-
-@functools.lru_cache(maxsize=None)
-def _delegated_results() -> Optional[Dict[str, Dict[str, str]]]:
-    python = _venv_python()
-    if python is None:
-        return None
-    with tempfile.TemporaryDirectory() as tmp:
-        out = Path(tmp) / "cad_results.json"
-        res = subprocess.run(
-            [python, "-I", str(Path(__file__).resolve()), RUN_CAD_SUITE_FLAG, str(out)],
-            capture_output=True, text=True, timeout=CAD_SUITE_TIMEOUT_SEC, env=_clean_env(),
-        )
-        if res.returncode != 0 or not out.is_file():
-            return {"__error__": {"status": "error", "detail": (res.stdout + res.stderr)[-4000:]}}
-        return json.loads(out.read_text(encoding="utf-8"))
-
-
-def _cad_case(cls: type) -> type:
-    for name in [n for n in vars(cls) if n.startswith("test_")]:
-        original = getattr(cls, name)
-
-        def wrapper(self: unittest.TestCase, _original: Callable = original, _name: str = name) -> None:
-            if HAS_CAD:
-                _original(self)
-                return
-            results = _delegated_results()
-            if results is None:
-                self.skipTest(
-                    "CAD packages are missing here and no venv was found "
-                    f"(set {VENV_PYTHON_ENV} or install ~/.monozukuri-next/venv)"
-                )
-            entry = results.get(_name) or results.get("__error__") or {"status": "error", "detail": "not run"}
-            if entry["status"] == "ok":
-                return
-            if entry["status"] == "skip":
-                self.skipTest(entry["detail"])
-            self.fail(f"delegated run in the venv: {entry['status']}: {entry['detail']}")
-
-        setattr(cls, name, functools.wraps(original)(wrapper))
-    return cls
 
 
 def _full_manifest() -> Dict[str, Any]:
@@ -1400,71 +1325,8 @@ class BoundaryAndDelegationTests(unittest.TestCase):
             self.assertEqual(gate.check_ai_words([SPEC_PATH]), [])
 
     def test_tc24_system_python_delegates_cad_tests_to_the_venv(self) -> None:
-        cad_tests = sorted(n for c in CAD_TEST_CLASSES for n in vars(c) if n.startswith("test_"))
-        self.assertEqual(len(cad_tests), len(set(cad_tests)))
-        self.assertGreaterEqual(len([n for n in cad_tests if n.startswith("test_tc")]), 17)
-        if not HAS_CAD:
-            results = _delegated_results()
-            if results is None:
-                self.skipTest(f"no venv with the CAD packages (set {VENV_PYTHON_ENV} or install ~/.monozukuri-next/venv)")
-            self.assertNotIn("__error__", results, results.get("__error__"))
-            self.assertEqual(sorted(results), cad_tests)
-            self.assertEqual({n: r["status"] for n, r in results.items()}, {n: "ok" for n in cad_tests})
-            return
-        venv = _venv_python()
-        if venv is None:
-            self.skipTest("the CAD packages are importable here but no venv python was found to delegate to")
-        res = subprocess.run(
-            [sys.executable, "-m", "unittest", "-v", *(f"{Path(__file__).stem}.{c.__name__}" for c in CAD_TEST_CLASSES)],
-            cwd=str(TESTS_DIR), capture_output=True, text=True, timeout=CAD_SUITE_TIMEOUT_SEC,
-            env=_clean_env(**{FORCE_DELEGATION_ENV: "1", VENV_PYTHON_ENV: venv}),
-        )
-        output = res.stdout + res.stderr
-        self.assertEqual(res.returncode, 0, output[-4000:])
-        self.assertIn(f"Ran {len(cad_tests)} tests", output)
-        self.assertNotIn("(skipped=", output)
-        self.assertIn("\nOK\n", output)
-
-
-class _CollectingResult(unittest.TestResult):
-    def __init__(self) -> None:
-        super().__init__()
-        self.outcome: Dict[str, Dict[str, str]] = {}
-
-    def _put(self, test: unittest.TestCase, status: str, detail: str = "") -> None:
-        self.outcome[test._testMethodName] = {"status": status, "detail": detail[-4000:]}
-
-    def addSuccess(self, test: unittest.TestCase) -> None:
-        super().addSuccess(test)
-        self._put(test, "ok")
-
-    def addFailure(self, test: unittest.TestCase, err: Any) -> None:
-        super().addFailure(test, err)
-        self._put(test, "fail", self._exc_info_to_string(err, test))
-
-    def addError(self, test: unittest.TestCase, err: Any) -> None:
-        super().addError(test, err)
-        self._put(test, "error", self._exc_info_to_string(err, test))
-
-    def addSkip(self, test: unittest.TestCase, reason: str) -> None:
-        super().addSkip(test, reason)
-        self._put(test, "skip", reason)
-
-    def addSubTest(self, test: unittest.TestCase, subtest: unittest.TestCase, err: Any) -> None:
-        super().addSubTest(test, subtest, err)
-        if err is not None:
-            self._put(test, "fail", self._exc_info_to_string(err, test))
-
-
-def _run_cad_suite(out_path: str) -> int:
-    suite = unittest.TestSuite(unittest.defaultTestLoader.loadTestsFromTestCase(c) for c in CAD_TEST_CLASSES)
-    result = _CollectingResult()
-    suite.run(result)
-    Path(out_path).write_text(json.dumps(result.outcome, ensure_ascii=False), encoding="utf-8")
-    return 0
+        CAD.assert_delegates(self, CAD_TEST_CLASSES, min_tc_tests=17)
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 3 and sys.argv[1] == RUN_CAD_SUITE_FLAG:
-        sys.exit(_run_cad_suite(sys.argv[2]))
-    unittest.main()
+    main(CAD_TEST_CLASSES)
