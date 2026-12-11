@@ -15,12 +15,13 @@ from .checks_report import CheckFinding
 if TYPE_CHECKING:
     from .geometry_io import LoadedAssembly, LoadedPart
 
-__all__ = ["SECTION_PLANES", "attach_auto_sections", "render_section_svg"]
+__all__ = ["SECTION_PLANES", "VIEWS_DIR", "attach_auto_sections", "render_section_svg"]
 
 Vec3 = Tuple[float, float, float]
 
 CANVAS_PX = 640
 SECTION_SEVERITIES = frozenset({"blocker", "advisory"})
+VIEWS_DIR = "views"
 # 理由: 仕様書 §2-10 (2)。平面の名前、法線の軸、(u, v) を取り出す固定の 4×4 変換（行列式は +1 で、u・v・法線が右手系）
 SECTION_PLANES: Mapping[str, Tuple[int, Tuple[Tuple[float, ...], ...]]] = {
     "YZ": (0, ((0.0, 1.0, 0.0, 0.0), (0.0, 0.0, 1.0, 0.0), (1.0, 0.0, 0.0, 0.0), (0.0, 0.0, 0.0, 1.0))),
@@ -243,7 +244,7 @@ def attach_auto_sections(
     *,
     use_chromium: bool = True,
 ) -> Tuple[CheckFinding, ...]:
-    views = Path(out_dir) / "views"
+    views = Path(out_dir) / VIEWS_DIR
     # 理由: 同じ出力先へ監査をやり直したとき、前の回の断面（消えた所見の連番や、PNG と SVG の両方）が残ると、今の所見と取り違えるため
     if views.is_dir():
         for pattern in SECTION_FILE_GLOBS:

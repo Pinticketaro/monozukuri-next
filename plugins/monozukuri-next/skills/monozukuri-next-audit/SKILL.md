@@ -39,19 +39,17 @@ Performs a rigorous, evidence-based engineering audit (`K0`–`K12`) on any mech
 
 ### Step 1: Run Automated Geometric & B-rep Analyzer
 ```bash
-<python> scripts/run_audit.py "<target-path>" [--version v01] [--process auto] [--manifest "<audit_manifest.json>"] [--out "<report-dir>"] [--tier auto|free|pro] [--no-chromium] [--json]
+<python> scripts/run_audit.py "<target-path>" [--version v01] [--process auto] [--manifest "<audit_manifest.json>"] [--out "<report-dir>"] [--tier auto|free|pro] [--no-chromium] [--lang en|ja] [--json]
 ```
-`run_audit.py` auto-detects the input type:
-- **Native project**: Evaluates full `K0`–`K12` using exact `design/spec_vNN.json` joint/keepout metadata and OpenCascade B-rep topology.
-- **Standard CAD assembly / part (`STEP` / `STL` / `DXF`)**: Automatically executes:
-  - `K1` (all-pairs static boolean intersection & narrow clearances)
-  - `K8` (`is_watertight`, B-rep validity, real `extents` vs. machine/supplier envelope)
-  - `K9-graph` (`networkx` contact connectivity → catches floating bezels, disconnected clamps)
-  - Manifest-assisted `K2-io` / `K3` / `K9-rot` / `K10-sweep` (using `--manifest <audit_manifest.json>` to declare shaft axes, port directions, or rotating subassemblies on exported CAD files that lack formal `Joint` metadata)
-  - `K11` / `K12` B-rep CNC & Sheet Metal analyzers when `.step` / `.stp` files are present.
+Any Python 3.9+ works: without the CAD packages, the script reruns itself in `~/.monozukuri-next/venv` (no venv: run `monozukuri-next-setup` first). `run_audit.py` auto-detects the input type:
+- **Native project** (a folder with `project.json` or `params/vNN.json`): audits the latest `params/vNN.json`, or `--version`. Runs `K7` (params DAG, with the parent version named in `parents`), takes joints, keepouts and fasteners from `design/spec_vNN.json`, and reads the assembly from `out/vNN/mfg/step/assembly_vNN.step`. Without that STEP file every geometry check is `unverified` (`native_assembly_step_not_found`). `--manifest` is refused for a native project.
+- **Standard CAD files** (one `.step` / `.stp` / `.stl` / `.3mf` / `.dxf` file, or a folder of part files): reads `--manifest`, or `<folder>/audit_manifest.json` when the target is a folder. Use the manifest to declare shaft axes, port directions, fasteners, keepouts and the assembly sequence that exported CAD files lack. A check whose declaration is missing is `unverified` with a `*_not_declared` reason; a DXF-only input makes every 3D check `unverified` (`dxf_only_input`).
+- **Checks run**: `K1`, `K8`, `K9-graph`, `K10-hole`, and with `mnx_pro` also `K0`, `K2`, `K2-io`, `K3`, `K4`, `K5`, `K6`, `K9-rot`, `K10-sweep`. `--tier free`, or `--tier auto` without `mnx_pro`, records those 9 as `unverified` (`pro_tier_required`); `--tier pro` without `mnx_pro` is an environment error. `K11` / `K12` (CNC and sheet-metal B-rep) are specified in `references/checks-k0-k12.md` but not run by this script yet: cover them in Step 2.
+- `--process` overrides the process (`default_process` of the manifest, `processes` of `project.json`).
 - Automatically slices a zoomed orthographic cross-section (`YZ` / `XZ` / `XY`, world `+Z` up) through the `location_mm` of every blocker / advisory finding and saves it as `views/section_<finding_id>_<NNN>.png` (`NNN` from `001`). Without Chromium, or with `--no-chromium`, it saves `views/section_<finding_id>_<NNN>.svg` instead. The path is recorded in the finding's `auto_section`.
-- The audit never writes into `<target-path>`. Without `--out`, `checks_report.json` and `views/` go to `<cache_dir>/audits/<slug>_<hash8>` (`cache_dir` from `env_setup`, default `~/.cache/monozukuri-next`).
-- Exit codes: `0` = finished with no blocker, `3` = finished with at least one blocker, `1` = run / input / environment error (missing target, invalid manifest, no venv), `2` = command-line argument error.
+- The audit never writes into `<target-path>`. Without `--out`, `checks_report.json` and `views/` go to `<cache_dir>/audits/<slug>_<hash8>` (`cache_dir` from `env_setup`, default `~/.cache/monozukuri-next`). An output folder (the default or `--out`) whose `checks_report.json` or `views/` would land inside `<target-path>`, or inside the folder of a target file, stops the run with exit code `1`.
+- `checks_report.json` also records `target` (`mode`: `native` or `standard`, and the absolute `path`) and, when the loader repaired or skipped something, `load_warnings`.
+- Exit codes: `0` = finished with no blocker, `3` = finished with at least one blocker, `1` = run / input / environment error (missing target, invalid manifest, no venv or a venv Python that cannot start, an output folder that cannot be written), `2` = command-line argument error.
 
 ### Step 2: Upstream Engineering Cross-Check (Layer 1–5 Review)
 Supplement the script's geometric facts by inspecting source parameters/code or CAD structure against the 5-layer V-Model (`../monozukuri-next-design/references/mech-v-model.md`):
