@@ -16,7 +16,11 @@ All check scripts are **deterministic, fact-only measurement engines**: they com
   1. If any actuator is open-loop incremental (`stepper`, `continuous_servo`) and drives indexed positions, `flows.signal_and_io.homing.method` must be non-empty (`blocker` if missing).
   2. Every entry in `flows.signal_and_io.external_interfaces` must map to an existing `Keepout(kind="io_plug")` (`blocker` if missing).
   3. Every bearing sharing a shaft with $\ge 2$ bearings must declare `bearing_role` with at most one `"locating"` bearing per shaft (`blocker` if two `"locating"` bearings fight axially without compliant preload).
-  4. Driven rotary/linear joints must declare commercial bearing/bushing/metal-shaft support (`blocker` if continuous/motorized motion relies on bare plastic-on-plastic rubbing) and an elementary torque safety margin $\ge 2.5\times$ peak load (`advisory` / `blocker`).
+  4. Driven rotary/linear joints must declare commercial bearing/bushing/metal-shaft support (`blocker` if continuous/motorized motion relies on bare plastic-on-plastic rubbing). Torque safety factor $SF = \tau_{\text{rated}} / \tau_{\text{peak}}$: $SF < 1.5$ → **`blocker`**, $1.5 \le SF < 2.5$ → **`advisory`**, $SF \ge 2.5$ → pass; either torque missing → **`unverified`**.
+  5. **`K0-kc`** (key characteristics in `kcs`):
+     - `kind: "window_aperture"` (`parts: [window_part, occluder_part]`): project `window_part` along `view_axis` and take its inner openings; measure how far the projected `occluder_part` reaches into an opening along `measure_axis`. Protrusion > `max_mm` → **`blocker`**; without `max_mm`, protrusion $> 0.05\text{ mm}$ → **`advisory`**. `min_mm` / `target_mm` on a window KC → **`unverified`** (declare a separate `clearance_range` KC instead). The auto section is cut through the plane that holds both axes. `section_plane` (`"X"`, `"Y"` or `"Z"`) overrides it with the plane across that axis, at `section_coord_mm` when given.
+     - `kind: "clearance_range"`: the gap along `measure_axis` (or the minimum surface distance without it) outside `min_mm` / `max_mm` → **`blocker`**; outside `target_mm: [lo, hi]` only → **`advisory`**.
+     - A KC part that is not loaded, marked `is_reference`, or has an invalid mesh → **`unverified`**.
 
 ### `K1` — All-Pairs Static Interference & Minimum Clearance
 - **Input**: Manufactured + COTS solids; `overlap_ok` pair whitelist (e.g., compressed foam gasket).
@@ -27,7 +31,7 @@ All check scripts are **deterministic, fact-only measurement engines**: they com
 - **Thresholds**: $V_{ij} > 10^{-3}\text{ mm}^3$ (not in `overlap_ok`) → **`blocker`**. $0 < d_{ij} < C_{\text{min}}$ on non-contacting parts → **`advisory`**.
 
 ### `K2` & `K2-io` — COTS Max Envelope, Tool Access & External I/O Reach
-- **Input**: `keepouts` list (`kind`: `"cots_max"`, `"wire_bend"`, `"tool_access"`, `"io_plug"`).
+- **Input**: `keepouts` list (`kind`: `"cots_max"`, `"wire_bend"`, `"wire_slack_bay"`, `"tool_access"` → `K2`; `"io_plug"` → `K2-io`).
 - **Algorithm**:
   - For `"io_plug"`, build a stepped prism starting at the receptacle mating face on the PCB/module:
     - Tongue insertion segment + **overmold plug body** (e.g., USB-C `12.4 × 6.6 mm`) extending along insertion direction $\hat{u}$ beyond the assembly's outer bounding box.
@@ -38,7 +42,9 @@ All check scripts are **deterministic, fact-only measurement engines**: they com
 - **Input**: Fastener metadata from `fastener_pair` (or screw solids + pilot holes).
 - **Measurements**:
   1. Tip clearance to blind hole bottom: $c_{\text{tip}} = L_{\text{hole}} - L_{\text{engagement}}$ (`blocker` if $c_{\text{tip}} < 0.3\text{ mm}$ → screw bottoms out before clamping).
-  2. Thread engagement length $L_{\text{eng}}$ (`blocker` if $L_{\text{eng}} < 1.5 d$ in plastic/Al or $< L_{\text{insert}} - 1.0\text{ mm}$).
+  2. Thread engagement length $L_{\text{eng}}$:
+     - Tapped directly (`target_kind: "tapped"`), by `target_material_category` (all 10 categories): `steel` / `stainless_steel` $1.0d$, `copper_alloy` $1.2d$, `thermoplastic` / `thermoset_resin` / `elastomer` / `wood_engineered` / `aluminum` / `acrylic` / `other` $1.5d$; shorter → **`blocker`**. A direct tap into `acrylic` also gets an **`advisory`** (it cracks).
+     - Heat-set insert (`target_kind: "insert"`): $L_{\text{eng}} < L_{\text{insert}} - 0.5\text{ mm}$ → **`blocker`**; $L_{\text{insert}} - 0.5\text{ mm} \le L_{\text{eng}} < L_{\text{insert}}$ → **`advisory`**.
   3. Resting-plane protrusion: if assembly rests on $Z=0$ without feet, any screw head/nut with $z_{\min} < -0.05\text{ mm}$ → **`blocker`** (scratches desk / rocks housing).
   4. Hole-to-edge distance on acrylic/sheet plates (`blocker` if $< 1.5 d_{\text{hole}}$ on brittle acrylic).
 
@@ -48,10 +54,10 @@ All check scripts are **deterministic, fact-only measurement engines**: they com
 - **Thresholds**: Free play $> 1.0\text{ mm}$ on functional alignment parts (PCBs, optical windows, sensors) → **`blocker`**; on loose trays/covers → **`advisory`**.
 
 ### `K5` — Assembly Sequence & Insertion / Service Path
-- **Input**: `assembly_sequence` `[(part_key, insert_dir, rot_sweep_deg, service_cover)]`.
+- **Input**: `assembly_sequence` entries `{"step", "part", "insert_dir", "twist_deg", "twist_axis", "twist_origin_mm", "fastener_ids", "service_cover"}`. `insert_dir` is the unit direction the part moves in as it goes in.
 - **Algorithm**:
   1. Incrementally accumulate assembled set $S_{k-1} = \{P_1, \dots, P_{k-1}\}$.
-  2. Sweep $P_k$ from outside $S_{k-1}$'s bounding box to its final pose along `-insert_dir` in $N$ steps (plus twist steps for bayonet locks), checking intersection against $S_{k-1}$.
+  2. Sweep $P_k$ along `+insert_dir` from outside $S_{k-1}$'s bounding box (on the `-insert_dir` side) to its final pose in $N$ steps (plus twist steps for bayonet locks), checking intersection against $S_{k-1}$.
   3. Verify at least one panel/cover marked `service_cover: true` can be removed last without colliding with internal subassemblies.
 - **Thresholds**: Path collision $> 10^{-2}\text{ mm}^3$ → **`blocker`**.
 
@@ -78,10 +84,11 @@ All check scripts are **deterministic, fact-only measurement engines**: they com
 - **Thresholds**: Number of connected components $> 1$ (excluding explicit external reference objects) → **`blocker`** (catches unfastened bezels, floating clamps, detached covers).
 
 ### `K9-rot` — Positive Torque Transmission (Spinning Shaft Check)
-- **Input**: Every pair `(driver, follower, axis)` declared with `kind: "driven_rigid"` (or audited motor shaft → hub pair).
-- **Algorithm**: Hold `driver` fixed and rotate `follower` around `axis` by $\Delta\theta \in \{3^\circ, 10^\circ, 25^\circ, 45^\circ\}$. Compute boolean intersection volume $V(\Delta\theta) = \text{vol}(\text{driver} \cap \text{rot}(\text{follower}, \Delta\theta))$.
+- **Input**: Every joint declared with `kind: "driven_rigid"` (`parent` = driver, `child` = follower, `axis`, `drive_lock`).
+- **Algorithm**: Hold `driver` fixed and rotate `follower` around `axis` by $\Delta\theta \in \{\pm 3^\circ, \pm 10^\circ, \pm 25^\circ, \pm 45^\circ\}$. Compute boolean intersection volume $V(\Delta\theta) = \text{vol}(\text{driver} \cap \text{rot}(\text{follower}, \Delta\theta))$ and subtract the initial overlap $V_0 = V(0^\circ)$.
 - **Thresholds**:
-  - If $\max_{\Delta\theta} V(\Delta\theta) == 0$ and `drive_lock` is form-fit (`double_d`, `single_d`, `keyway`, `spline`, `cross_pin`) → **`blocker`** ("No positive rotational lock geometry — shaft spins freely inside round bore!").
+  - `drive_lock` missing, `""` or `"none"` (a round bore) → **`blocker`**.
+  - Form-fit lock (`double_d`, `single_d`, `keyway`, `spline`, `cross_pin`): if $\max_{\Delta\theta > 0}(V - V_0)$ or $\max_{\Delta\theta < 0}(V - V_0)$ is $< 10^{-2}\text{ mm}^3$ → **`blocker`** (the shaft spins in a round bore, or a round shaft is only press-fitted).
   - If `drive_lock == "set_screw_flat"`, verify set-screw pilot hole intersects the shaft's flat normal.
 
 ### `K10-sweep` & `K10-hole` — Dynamic Motion Sweep & Payload Retention
@@ -128,10 +135,14 @@ Inspects exact OpenCascade B-rep faces/edges:
       "measured": {"concave_radius_mm": 1.6, "pocket_depth_mm": 14.0, "ld_ratio": 4.38},
       "rule": {"source": "MISUMI meviy CNC Guideline (2026)", "limit": "L/D <= 4.0 recommended, <= 6.0 max"},
       "suggested_action": "Increase pocket corner radius from R1.6 to R2.0 (phi 4mm endmill, L/D = 3.5) if mating clearance permits.",
-      "auto_section": "views/section_warn_K11_1.png"
+      "auto_section": "views/section_K11_001.png",
+      "finding_key": "K11:motor_mount_cnc:001",
+      "resolution_mode": "design_decision"
     }
   ]
 }
 ```
 
-`location_mm` and `auto_section` are `null` for checks that have no place in the model (`K0`, `K7`); `parts` may be empty for findings about the whole project.
+`location_mm` and `auto_section` are `null` for checks that have no place in the model (`K7`, and `K0` except `K0-kc`); `parts` may be empty for findings about the whole project. `auto_section` is `views/section_<finding_id>_<NNN>.png` (`.svg` without Chromium), relative to the report folder.
+
+`finding_key` (`<id>:<sorted parts joined by +, or project>:<NNN>`) and `resolution_mode` (`missing_context`, `auto_repair` or `design_decision`) are added at the top level of each finding by `assemble_checks_report`; they are not repeated inside `measured`.

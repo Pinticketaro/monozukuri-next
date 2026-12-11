@@ -3,6 +3,9 @@ from __future__ import annotations
 
 import ast
 import dataclasses
+import importlib.util
+import re
+import struct
 import math
 import subprocess
 import sys
@@ -30,6 +33,7 @@ if str(TESTS_DIR) not in sys.path:
 import mnx_pro
 from mnx_core import audit_manifest as am
 from mnx_core import checks_report as cr
+from mnx_core import section_render as sr
 from mnx_core.library_store import MATERIAL_CATEGORIES
 from mnx_core.params_dag import CheckFinding
 from mnx_pro import checks_function_fastener_rot as pro
@@ -314,8 +318,9 @@ class ProRegistryAndMetadataTests(unittest.TestCase):
             with self.subTest(kcs_with_tier=doc.get("tier")):
                 findings = list(pro.check_k0(empty, _ctx(**doc)))
                 self.assertEqual(_ids(findings), [("K0-kc", "unverified")])
-                self.assertEqual(dict(findings[0].measured), {"reason": "kc_check_not_available",
-                                                              "kc_ids": ["gap", "window"]})
+                self.assertEqual(dict(findings[0].measured), {
+                    "reason": "referenced_part_not_loaded", "missing_parts": ["bezel", "drum", "frame", "stopper"],
+                    "kc_ids": ["gap", "window"]})
                 self.assertEqual(findings[0].parts, ("bezel", "drum", "frame", "stopper"))
                 report = cr.assemble_checks_report("v01", findings, ["K0"])
                 self.assertEqual(report["summary"]["pass"], 0)
@@ -790,6 +795,57 @@ def _keyed_pair(slot_start_deg: float) -> List[Tuple[str, Any]]:
     motor = _column(14.0, -19.0, 0.0) + shaft
     hub = _column(6.0, 1.0, 9.0) - (_column(2.6, 0.0, 10.0) + _sector(3.6, slot_start_deg, 75.0, 0.0, 10.0))
     return [("motor", motor), ("hub", hub)]
+
+
+
+def _kc_window(**overrides: Any) -> Dict[str, Any]:
+    kc: Dict[str, Any] = {"id": "window", "kind": "window_aperture", "parts": ["bezel", "stopper"], "view_axis": "y",
+                          "measure_axis": "z"}
+    kc.update(overrides)
+    return {k: v for k, v in kc.items() if v is not None}
+
+
+class SectionAndKcBoundaryTests(unittest.TestCase):
+    def test_tc23_k0_kc_reference_invalid_and_axis_errors_are_unverified(self) -> None:
+        bezel = _stub_assembly("bezel", "stopper", invalid=("stopper",))
+        findings = list(pro.check_k0(bezel, _ctx(kcs=[_kc_window()])))
+        self.assertEqual(_ids(findings), [("K0-kc", "unverified")])
+        self.assertEqual(findings[0].measured["reason"], "invalid_manifold")
+        reference = list(pro.check_k0(_stub_assembly("bezel", "stopper"),
+                                      _ctx(kcs=[_kc_window()], parts={"stopper": {"is_reference": True}})))
+        self.assertEqual([f.measured["reason"] for f in reference], ["reference_part_excluded"])
+        for kc, reason in (
+            (_kc_window(view_axis=None), "kc_axes_missing"),
+            (_kc_window(measure_axis=None), "kc_axes_missing"),
+            (_kc_window(measure_axis="-y"), "measure_axis_parallel_to_view_axis"),
+            (_kc_window(min_mm=1.0), "window_limit_unsupported"),
+            (_kc_window(target_mm=[0.0, 0.5]), "window_limit_unsupported"),
+        ):
+            with self.subTest(reason=reason, kc=kc):
+                found = list(pro.check_k0(_stub_assembly("bezel", "stopper"), _ctx(kcs=[kc])))
+                self.assertEqual(_ids(found), [("K0-kc", "unverified")])
+                self.assertEqual(found[0].measured, {"reason": reason, "kc_id": "window"})
+                self.assertIsNone(found[0].location_mm)
+                self.assertEqual(cr.assemble_checks_report("v01", found, ["K0"])["summary"]["pass"], 0)
+
+    def test_tc22_findings_without_a_place_are_left_alone_and_nothing_is_written(self) -> None:
+        findings = (
+            CheckFinding(id="K0", severity="blocker", parts=(), measured={}, rule={}, suggested_action="x"),
+            CheckFinding(id="K1", severity="unverified", parts=("a",), measured={}, rule={}, suggested_action="x",
+                         location_mm=(0.0, 0.0, 0.0)),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(sr.attach_auto_sections(findings, _stub_assembly("a"), Path(tmp)), findings)
+            self.assertFalse((Path(tmp) / "views").exists())
+        with self.assertRaises(ValueError):
+            sr.render_section_svg(findings[0], _stub_assembly("a"))
+        probe = (
+            "import sys; sys.path.insert(0, sys.argv[1]); import mnx_core.section_render;"
+            f"print(sorted(m for m in sys.modules if m.split('.')[0] in {set(CAD_MODULE_ROOTS + ('playwright',))!r}))"
+        )
+        res = subprocess.run([sys.executable, "-I", "-c", probe, str(PLUGIN_PYTHON_DIR)], capture_output=True,
+                             text=True, timeout=120)
+        self.assertEqual((res.returncode, res.stdout.strip()), (0, "[]"), res.stderr)
 
 
 def _drive_joint(**overrides: Any) -> Dict[str, Any]:
@@ -1591,12 +1647,211 @@ class PlayAssemblySweepCadTests(_StepFixture):
                 self.assertTrue(math.isclose(m["min_clearance_mm"], expected, abs_tol=1e-6), m)
 
 
-CAD_TEST_CLASSES = (KinematicCadTests, KeepoutPcbCadTests, PlayAssemblySweepCadTests)
+
+def _bezel(window_top: float = 118.0) -> Any:
+    return _slab(-30, 30, 0, 3, 100, 130) - _slab(-20, 20, -1, 4, 105, window_top)
+
+
+def _svg_paths(svg: str) -> Dict[str, str]:
+    return dict(re.findall(r'<path data-part="([^"]+)" d="([^"]+)"', svg))
+
+
+def _svg_points(d: str) -> List[Tuple[float, float]]:
+    nums = [float(n) for n in re.findall(r"-?\d+(?:\.\d+)?", d)]
+    return list(zip(nums[0::2], nums[1::2]))
+
+
+def _png_size(data: bytes) -> Tuple[int, int]:
+    return struct.unpack(">II", data[16:24])
+
+
+@CAD.case
+class SectionRenderCadTests(_StepFixture):
+    def _holed(self) -> Any:
+        plate = ("plate", _slab(-20, 20, -5, 5, 0, 30) - _slab(-5, 5, -6, 6, 10, 20))
+        rod = ("rod", _slab(-2, 2, -8, 8, 18, 40))
+        base = ("base", _slab(-40, 40, -20, 20, -5, 0))
+        return self._assembly([plate, rod, base], name="holed")
+
+    def _finding(self, **measured: Any) -> CheckFinding:
+        return CheckFinding(id="K1", severity="blocker", parts=("plate", "rod"), measured=measured, rule={},
+                            suggested_action="x", location_mm=(0.0, 0.0, 25.0))
+
+    def test_tc21_section_svg_is_flipped_holed_and_zoomed(self) -> None:
+        from trimesh.path import Path2D
+
+        self.assertIsNone(importlib.util.find_spec("rtree"))
+        assembly = self._holed()
+        with mock.patch.object(Path2D, "polygons_full", new_callable=mock.PropertyMock,
+                               side_effect=AssertionError("polygons_full needs rtree")):
+            svg = sr.render_section_svg(self._finding(section_plane="Y", intersection_volume_mm3=400.0), assembly)
+            auto = sr.render_section_svg(self._finding(), assembly)
+        self.assertIn('width="640" height="640"', svg)
+        self.assertIn('data-plane="XZ"', svg)
+        self.assertIn('data-plane="YZ"', auto)
+        self.assertIn('viewBox="-15 -40 30 30"', svg)
+        self.assertIn("intersection_volume_mm3=400", svg)
+        paths = _svg_paths(svg)
+        self.assertEqual(sorted(paths), ["base", "plate", "rod"])
+        self.assertEqual(paths["plate"].count("M "), 2)
+        self.assertEqual(svg.count('fill-rule="evenodd"'), 3)
+        for key, color in (("plate", "#dc2626"), ("rod", "#2563eb"), ("base", "#94a3b8")):
+            with self.subTest(part=key):
+                self.assertRegex(svg, f'data-part="{key}"[^>]*fill="{color}"')
+        plate = _svg_points(paths["plate"])
+        self.assertAlmostEqual(min(v for _, v in plate), -30.0, places=4)
+        self.assertAlmostEqual(max(v for _, v in plate), 0.0, places=4)
+        self.assertGreater(min(v for _, v in _svg_points(paths["base"])), -1e-6)
+        self.assertLess(max(v for _, v in _svg_points(paths["rod"])), -17.9)
+        apart = self._assembly([("a", _slab(0, 2, 0, 2, 0, 2)), ("b", _slab(30, 32, 0, 2, 0, 2))], name="apart")
+        gap = CheckFinding(id="K1", severity="advisory", parts=("a", "b"), measured={"section_plane": "Z"}, rule={},
+                           suggested_action="x", location_mm=(16.0, 1.0, 1.0))
+        self.assertIn('viewBox="-19 -36 70 70"', sr.render_section_svg(gap, apart))
+
+    def test_tc22_png_offline_and_svg_fallback_with_numbered_names(self) -> None:
+        assembly = self._holed()
+        second = dataclasses.replace(self._finding(), location_mm=(0.0, 0.0, 22.0))
+        odd = dataclasses.replace(self._finding(), id="K0-kc/x:y", severity="advisory")
+        skip = dataclasses.replace(self._finding(), severity="unverified")
+        findings = (self._finding(), skip, second, odd)
+        expected = ["views/section_K1_001", None, "views/section_K1_002", "views/section_K0-kc_x_y_001"]
+        browsers = sr._browsers_dir()
+        for label, patch in (
+            ("no_chromium_flag", None),
+            ("chromium_missing", mock.patch.object(sr, "_browsers_dir", return_value=self.base / "empty")),
+        ):
+            with self.subTest(label=label):
+                out_dir = self.base / label
+                if patch is None:
+                    out = sr.attach_auto_sections(findings, assembly, out_dir, use_chromium=False)
+                else:
+                    with patch:
+                        out = sr.attach_auto_sections(findings, assembly, out_dir)
+                self.assertEqual([f.auto_section for f in out], [None if e is None else e + ".svg" for e in expected])
+                self.assertEqual([dataclasses.replace(f, auto_section=None) for f in out], list(findings))
+                self.assertEqual(sorted(p.name for p in (out_dir / "views").iterdir()),
+                                 ["section_K0-kc_x_y_001.svg", "section_K1_001.svg", "section_K1_002.svg"])
+                self.assertTrue((out_dir / out[0].auto_section).read_text(encoding="utf-8").startswith("<svg"))
+        stale = self.base / "stale"
+        sr.attach_auto_sections(findings, assembly, stale, use_chromium=False)
+        (stale / "views" / "keep.txt").write_text("x", encoding="utf-8")
+        (stale / "views" / "section_K9-rot_001.png").write_bytes(b"old")
+        sr.attach_auto_sections(findings[:1], assembly, stale, use_chromium=False)
+        self.assertEqual(sorted(p.name for p in (stale / "views").iterdir()), ["keep.txt", "section_K1_001.svg"])
+        def _half_written(jobs: Sequence[Tuple[str, Path]], _browsers: Path) -> List[str]:
+            jobs[0][1].write_bytes(b"partial")
+            raise RuntimeError("no display")
+
+        with mock.patch.object(sr, "_chromium_ready", return_value=True), \
+                mock.patch.object(sr, "_rasterize", side_effect=_half_written):
+            with self.assertWarnsRegex(RuntimeWarning, "no display"):
+                failed = sr.attach_auto_sections(findings, assembly, self.base / "failed")
+        self.assertEqual([f.auto_section for f in failed], [None if e is None else e + ".svg" for e in expected])
+        self.assertEqual(sorted(p.name for p in (self.base / "failed" / "views").iterdir()),
+                         ["section_K0-kc_x_y_001.svg", "section_K1_001.svg", "section_K1_002.svg"])
+        if not sr._chromium_ready(browsers):
+            self.skipTest("Playwright Chromium is not installed under <mnx_home>/browsers")
+        out = sr.attach_auto_sections(findings, assembly, self.base / "png")
+        self.assertEqual([f.auto_section for f in out], [None if e is None else e + ".png" for e in expected])
+        data = (self.base / "png" / out[0].auto_section).read_bytes()
+        self.assertEqual(data[:8], b"\x89PNG\r\n\x1a\n")
+        self.assertEqual(_png_size(data), (640, 640))
+        outside = '<svg xmlns="http://www.w3.org/2000/svg" width="640" height="640"><image href="http://example.invalid/a.png" width="9" height="9" /></svg>'
+        blocked = sr._rasterize([(outside, self.base / "outside.png")], browsers)
+        self.assertEqual(blocked, ["http://example.invalid/a.png"])
+        self.assertEqual(_png_size((self.base / "outside.png").read_bytes()), (640, 640))
+
+    def test_tc23_k0_kc_window_overhang_of_defect_8_and_its_section(self) -> None:
+        stopper = lambda bottom: ("stopper", _slab(-25, 25, 5, 8, bottom, 122))
+        flawed = self._assembly([("bezel", _bezel()), stopper(117.1)], name="flawed")
+        findings = list(pro.check_k0(flawed, _ctx(kcs=[_kc_window()])))
+        self.assertEqual(_kinds(findings), [("K0-kc", "advisory", "window_aperture")])
+        m = findings[0].measured
+        self.assertTrue(math.isclose(m["protrusion_mm"], 0.9, abs_tol=1e-3), m)
+        self.assertEqual((m["limit_mm"], m["section_plane"], m["kc_id"]), (0.05, "X", "window"))
+        self.assertTrue(all(math.isclose(a, b, abs_tol=1e-3) for a, b in zip(findings[0].location_mm, (0, 1.5, 117.55))))
+        for max_mm, expected in ((0.5, [("K0-kc", "blocker", "window_aperture")]), (0.9 + 1e-4, [])):
+            with self.subTest(max_mm=max_mm):
+                self.assertEqual(_kinds(pro.check_k0(flawed, _ctx(kcs=[_kc_window(max_mm=max_mm)]))), expected)
+        placed = list(pro.check_k0(flawed, _ctx(kcs=[_kc_window(section_plane="Z", section_coord_mm=117.5)])))
+        self.assertEqual(placed[0].measured["section_plane"], "Z")
+        self.assertAlmostEqual(placed[0].location_mm[2], 117.5)
+        out = sr.attach_auto_sections(findings, flawed, self.base / "audit", use_chromium=False)
+        svg = (self.base / "audit" / out[0].auto_section).read_text(encoding="utf-8")
+        self.assertEqual(out[0].auto_section, "views/section_K0-kc_001.svg")
+        self.assertIn('data-plane="YZ"', svg)
+        self.assertEqual(sorted(_svg_paths(svg)), ["bezel", "stopper"])
+        self.assertAlmostEqual(min(v for _, v in _svg_points(_svg_paths(svg)["stopper"])), -122.0, places=3)
+        self.assertAlmostEqual(max(v for _, v in _svg_points(_svg_paths(svg)["stopper"])), -117.1, places=3)
+        for bottom in (118.0, 118.2):
+            with self.subTest(fixed_bottom=bottom):
+                fixed = self._assembly([("bezel", _bezel()), stopper(bottom)], name=f"fixed{bottom}")
+                self.assertEqual(list(pro.check_k0(fixed, _ctx(kcs=[_kc_window()]))), [])
+        legs = _slab(-25, 25, 5, 8, 119, 121) + _slab(-20.5, -19.9, 5, 8, 110, 121) + _slab(19.9, 20.5, 5, 8, 110, 121)
+        teeth = self._assembly([("bezel", _bezel()), ("stopper", legs)], name="teeth")
+        across = _kc_window(measure_axis="x")
+        self.assertEqual(list(pro.check_k0(teeth, _ctx(kcs=[{**across, "max_mm": 0.15}]))), [])
+        tooth = list(pro.check_k0(teeth, _ctx(kcs=[{**across, "max_mm": 0.05}])))
+        self.assertEqual(_kinds(tooth), [("K0-kc", "blocker", "window_aperture")])
+        self.assertTrue(math.isclose(tooth[0].measured["protrusion_mm"], 0.1, abs_tol=1e-3), tooth[0].measured)
+        x, _, z = tooth[0].location_mm
+        self.assertTrue(19.9 - 1e-6 <= abs(x) <= 20.0 + 1e-6 and 110.0 <= z <= 118.0, tooth[0].location_mm)
+        self.assertEqual(tooth[0].measured["section_plane"], "Z")
+        solid = self._assembly([("bezel", _slab(-30, 30, 0, 3, 100, 130)), stopper(117.1)], name="solid")
+        self.assertEqual([f.measured.get("reason") for f in pro.check_k0(solid, _ctx(kcs=[_kc_window()]))],
+                         ["no_window_aperture"])
+        pair = self._assembly([("drum", _slab(0, 10, 0, 10, 0, 10)), ("frame", _slab(0, 10, 0, 10, 12, 20))], name="kc")
+        for kc, expected in (
+            ({"min_mm": 1.5}, []),
+            ({"min_mm": 2.5}, [("K0-kc", "blocker", "clearance_range")]),
+            ({"max_mm": 1.5}, [("K0-kc", "blocker", "clearance_range")]),
+            ({"target_mm": [1.5, 3.0]}, []),
+            ({"target_mm": [2.5, 3.0]}, [("K0-kc", "advisory", "clearance_range")]),
+            ({"target_mm": [2.5, 3.0], "measure_axis": "z"}, [("K0-kc", "advisory", "clearance_range")]),
+            ({"min_mm": 1.0, "measure_axis": "-z"}, []),
+            ({"target_mm": [1.5, 3.0], "max_mm": 1.5}, [("K0-kc", "blocker", "clearance_range")]),
+        ):
+            with self.subTest(kc=kc):
+                found = list(pro.check_k0(pair, _ctx(kcs=[{"id": "gap", "parts": ["drum", "frame"], **kc}])))
+                self.assertEqual(_kinds(found), expected)
+                for f in found:
+                    self.assertTrue(math.isclose(f.measured["clearance_mm"], 2.0, abs_tol=1e-6), f.measured)
+                    self.assertTrue(math.isclose(f.location_mm[2], 11.0, abs_tol=1e-6), f.location_mm)
+
+    def test_tc23_pro_registry_layers_and_synced_documents(self) -> None:
+        import test_manifests as gate
+
+        specs = mnx_pro.register_pro_checkers()
+        self.assertEqual([s.check_id for s in specs], list(cr.PRO_CHECK_IDS))
+        self.assertEqual(len(specs), 9)
+        py_files = sorted(MNX_CORE_DIR.glob("*.py")) + sorted(MNX_PRO_DIR.glob("*.py"))
+        self.assertIn(MNX_CORE_DIR / "section_render.py", py_files)
+        self.assertEqual(gate.check_python_comments(py_files), [])
+        skills = PLUGIN_PYTHON_DIR.parent / "skills"
+        docs = [skills / "monozukuri-next-audit" / "SKILL.md",
+                skills / "monozukuri-next-audit" / "references" / "checks-k0-k12.md",
+                skills / "monozukuri-next-design" / "references" / "mech-v-model.md"]
+        self.assertEqual(gate.check_markdown_links(docs, boundary_root=REPO_ROOT), [])
+        self.assertEqual(gate.check_ai_words(docs), [])
+        text = {p.name: p.read_text(encoding="utf-8") for p in docs}
+        self.assertIn("views/section_<finding_id>_<NNN>.png", text["SKILL.md"])
+        self.assertIn("`3` = finished with at least one blocker", text["SKILL.md"])
+        for needle in ("along `+insert_dir`", '"wire_slack_bay"', "L_{\\text{insert}} - 0.5", "SF < 1.5",
+                       "`K0-kc`", "finding_key", "resolution_mode", '"twist_origin_mm"', '"none"'):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, text["checks-k0-k12.md"])
+        self.assertNotIn("along `-insert_dir` in", text["checks-k0-k12.md"])
+        self.assertIn('"insert_dir", "twist_deg", "twist_axis", "twist_origin_mm", "fastener_ids", "service_cover"',
+                      text["mech-v-model.md"])
+        self.assertNotIn("insert_vec", text["mech-v-model.md"])
+
+
+CAD_TEST_CLASSES = (KinematicCadTests, KeepoutPcbCadTests, PlayAssemblySweepCadTests, SectionRenderCadTests)
 
 
 class DelegationTests(unittest.TestCase):
     def test_cad_tests_delegate_to_the_venv(self) -> None:
-        CAD.assert_delegates(self, CAD_TEST_CLASSES, min_tc_tests=14)
+        CAD.assert_delegates(self, CAD_TEST_CLASSES, min_tc_tests=18)
 
 
 if __name__ == "__main__":

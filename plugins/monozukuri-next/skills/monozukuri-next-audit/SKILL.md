@@ -39,7 +39,7 @@ Performs a rigorous, evidence-based engineering audit (`K0`–`K12`) on any mech
 
 ### Step 1: Run Automated Geometric & B-rep Analyzer
 ```bash
-<python> scripts/run_audit.py "<target-path>" [--version v01] [--process auto] [--manifest "<audit_manifest.json>"] [--out "<report-dir>"]
+<python> scripts/run_audit.py "<target-path>" [--version v01] [--process auto] [--manifest "<audit_manifest.json>"] [--out "<report-dir>"] [--tier auto|free|pro] [--no-chromium] [--json]
 ```
 `run_audit.py` auto-detects the input type:
 - **Native project**: Evaluates full `K0`–`K12` using exact `design/spec_vNN.json` joint/keepout metadata and OpenCascade B-rep topology.
@@ -49,7 +49,9 @@ Performs a rigorous, evidence-based engineering audit (`K0`–`K12`) on any mech
   - `K9-graph` (`networkx` contact connectivity → catches floating bezels, disconnected clamps)
   - Manifest-assisted `K2-io` / `K3` / `K9-rot` / `K10-sweep` (using `--manifest <audit_manifest.json>` to declare shaft axes, port directions, or rotating subassemblies on exported CAD files that lack formal `Joint` metadata)
   - `K11` / `K12` B-rep CNC & Sheet Metal analyzers when `.step` / `.stp` files are present.
-- Automatically slices zoomed cross-section PNGs (`audit_section_*.png`) at the centroid of every detected collision or critical gap.
+- Automatically slices a zoomed orthographic cross-section (`YZ` / `XZ` / `XY`, world `+Z` up) through the `location_mm` of every blocker / advisory finding and saves it as `views/section_<finding_id>_<NNN>.png` (`NNN` from `001`). Without Chromium, or with `--no-chromium`, it saves `views/section_<finding_id>_<NNN>.svg` instead. The path is recorded in the finding's `auto_section`.
+- The audit never writes into `<target-path>`. Without `--out`, `checks_report.json` and `views/` go to `<cache_dir>/audits/<slug>_<hash8>` (`cache_dir` from `env_setup`, default `~/.cache/monozukuri-next`).
+- Exit codes: `0` = finished with no blocker, `3` = finished with at least one blocker, `1` = run / input / environment error (missing target, invalid manifest, no venv), `2` = command-line argument error.
 
 ### Step 2: Upstream Engineering Cross-Check (Layer 1–5 Review)
 Supplement the script's geometric facts by inspecting source parameters/code or CAD structure against the 5-layer V-Model (`../monozukuri-next-design/references/mech-v-model.md`):

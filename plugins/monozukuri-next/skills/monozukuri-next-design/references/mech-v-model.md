@@ -66,7 +66,7 @@ Every rigid body in 3D has **6 Degrees of Freedom**: $(T_x, T_y, T_z, R_x, R_y, 
    - (3) Separate removal required to assemble/service internal parts;
    - (4) **Digital-Fab Criterion #4**: Combining them forces primary bending tension across weak FDM Z-layer interfaces, creates massive internal support towers, or creates unmachinable CNC undercuts / impossible sheet-metal bends.
 2. **Collision-Free Assembly Tree (`assembly_sequence`)**:
-   - Specify an ordered sequence of `(part_key, insert_vec, fastener_group, is_service_cover)` from base datum to final service cover. Verify that both the part and its fastening tool have a clear insertion path (`K5`).
+   - Specify an ordered list of steps from the base datum to the final service cover, each as `{"step", "part", "insert_dir", "twist_deg", "twist_axis", "twist_origin_mm", "fastener_ids", "service_cover"}` (the same keys as `audit_manifest.json`). `insert_dir` is the unit direction the part moves in as it goes in (it approaches from the `-insert_dir` side); the base part uses `[0, 0, 0]`. Verify that both the part and its fastening tool have a clear insertion path (`K5`).
 
 ---
 
@@ -140,7 +140,8 @@ While `mnx_synth` handles tightly coupled multi-parameter solvers (e.g., 6-DOF r
   ],
   "kcs": [
     {"id": "kc_stopper_overlap", "target_mm": [1.5, 3.0], "parts": ["top_stopper", "flaps_active"]},
-    {"id": "kc_tiebolt_to_bearing", "min_mm": 1.5, "parts": ["rotor_tie_bolts", "bearing_holder"]}
+    {"id": "kc_tiebolt_to_bearing", "min_mm": 1.5, "parts": ["rotor_tie_bolts", "bearing_holder"]},
+    {"id": "kc_bezel_window", "kind": "window_aperture", "parts": ["bezel", "top_stopper"], "view_axis": "y", "measure_axis": "z", "section_plane": "X"}
   ],
   "assembly_sequence": [
     {"step": 1, "part": "bottom_plate", "insert_dir": [0, 0, 0]},

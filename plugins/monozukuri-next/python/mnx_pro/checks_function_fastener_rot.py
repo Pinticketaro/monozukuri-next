@@ -1,9 +1,9 @@
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import TYPE_CHECKING, Any, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
-from mnx_core.audit_manifest import AuditContext, Fastener, Joint
+from mnx_core.audit_manifest import AuditContext, Fastener, Joint, KeyCharacteristic
 from mnx_core.checks_report import CheckFinding
 
 if TYPE_CHECKING:
@@ -19,6 +19,14 @@ K0_SOURCE = f"{RULE_DOC}#K0"
 K3_SOURCE = f"{RULE_DOC}#K3"
 K9_ROT_SOURCE = f"{RULE_DOC}#K9-rot"
 
+# 理由: 仕様書 §2-2 K0-kc。max_mm が無い窓のはみ出しの既定の許容値（テッセレーションの丸めより大きく、目で見える 0.1 mm より小さい）
+KC_WINDOW_DEFAULT_MAX_MM = 0.05
+# 理由: 投影した三角形のうち、見る向きと平行な面（面積がほぼ 0 の線）を和集合に入れないための下限。1e-3 mm 角の三角形より小さい
+KC_TRIANGLE_AREA_MIN_MM2 = 1e-9
+# 理由: 三角形の和集合の丸めで残る細い隙間を、窓と数えないための下限。0.1 mm 角の窓より十分小さい
+KC_APERTURE_AREA_MIN_MM2 = 1e-4
+# 理由: view_axis と measure_axis がほぼ平行なとき（はみ出しを測る向きが窓の面に無い）を見分ける幅
+KC_AXIS_PARALLEL_EPS = 1e-6
 # 理由: float の丸めで、基準値ちょうどの入力が基準の手前の区分に落ちないための幅。mm でも比でも、入力の桁（1e-3 程度）より十分小さい
 BOUNDARY_EPS = 1e-9
 
@@ -310,8 +318,190 @@ def _k0_drive(context: AuditContext) -> List[CheckFinding]:
     return findings
 
 
-def _k0_kc(context: AuditContext) -> List[CheckFinding]:
-    # 理由: KC の計測（K0-kc）は #6-d で入れる。それまで、KC を宣言したプロジェクトの K0 を pass にしないため
+def _axis_name(vec: Optional[Vec3]) -> Optional[str]:
+    if vec is None:
+        return None
+    for name, index in (("X", 0), ("Y", 1), ("Z", 2)):
+        if abs(abs(vec[index]) - 1.0) <= BOUNDARY_EPS:
+            return name
+    return None
+
+
+def _kc_basis(view: Vec3, measure: Vec3) -> Optional[Tuple[Vec3, Vec3]]:
+    dot = sum(a * b for a, b in zip(view, measure))
+    e1 = tuple(m - dot * v for m, v in zip(measure, view))
+    norm = math.sqrt(sum(c * c for c in e1))
+    if norm <= KC_AXIS_PARALLEL_EPS:
+        return None
+    u = (e1[0] / norm, e1[1] / norm, e1[2] / norm)
+    w = (view[1] * u[2] - view[2] * u[1], view[2] * u[0] - view[0] * u[2], view[0] * u[1] - view[1] * u[0])
+    return u, w
+
+
+def _projection(part: "LoadedPart", u: Vec3, w: Vec3) -> Any:
+    import numpy as np
+    import shapely
+    from shapely.geometry import Polygon
+
+    tris = np.asarray(part.trimesh_mesh.triangles, dtype=float)
+    pts = np.stack([tris @ np.asarray(u), tris @ np.asarray(w)], axis=-1)
+    a, b, c = pts[:, 0], pts[:, 1], pts[:, 2]
+    area = 0.5 * np.abs((b[:, 0] - a[:, 0]) * (c[:, 1] - a[:, 1]) - (c[:, 0] - a[:, 0]) * (b[:, 1] - a[:, 1]))
+    polys = [Polygon(t) for t, ar in zip(pts, area) if ar > KC_TRIANGLE_AREA_MIN_MM2]
+    return shapely.union_all(polys)
+
+
+def _kc_finding(kc: KeyCharacteristic, severity: str, measured: Dict[str, object], limit: str,
+                action: str, location: Optional[Vec3]) -> CheckFinding:
+    if kc.section_plane is not None:
+        measured["section_plane"] = kc.section_plane
+    return CheckFinding(
+        id="K0-kc",
+        severity=severity,
+        parts=_parts(*kc.parts),
+        measured=measured,
+        rule={"source": K0_SOURCE, "limit": limit},
+        suggested_action=action,
+        location_mm=location,
+    )
+
+
+def _on_section(kc: KeyCharacteristic, point: Sequence[float]) -> Vec3:
+    p = [float(c) for c in point]
+    if kc.section_plane is not None and kc.section_coord_mm is not None:
+        p["XYZ".index(kc.section_plane)] = float(kc.section_coord_mm)
+    return _pt(p)
+
+
+def _kc_window(assembly: "LoadedAssembly", kc: KeyCharacteristic) -> List[CheckFinding]:
+    if kc.min_mm is not None or kc.target_mm is not None:
+        return [_kc_finding(
+            kc, "unverified", {"reason": "window_limit_unsupported", "kc_id": kc.id},
+            "window_aperture takes only max_mm (the largest protrusion into the window)",
+            f"KC {kc.id!r}: a window_aperture KC is measured against max_mm only; remove min_mm / target_mm, or "
+            "declare a separate clearance_range KC for that range.", None)]
+    if kc.view_axis is None or kc.measure_axis is None:
+        return [_kc_finding(
+            kc, "unverified", {"reason": "kc_axes_missing", "kc_id": kc.id},
+            "window_aperture needs view_axis and measure_axis",
+            f"KC {kc.id!r}: give view_axis (the direction you look through the window) and measure_axis "
+            "(the direction the edge is measured in).", None)]
+    basis = _kc_basis(kc.view_axis, kc.measure_axis)
+    if basis is None:
+        return [_kc_finding(
+            kc, "unverified", {"reason": "measure_axis_parallel_to_view_axis", "kc_id": kc.id},
+            "measure_axis must not be parallel to view_axis",
+            f"KC {kc.id!r}: measure_axis is parallel to view_axis; pick an axis across the window.", None)]
+    from shapely.geometry import Polygon
+
+    u, w = basis
+    window, occluder = (assembly.part_map[k] for k in kc.parts)
+    frame = _projection(window, u, w)
+    solid = _projection(occluder, u, w)
+    apertures = []
+    for poly in (g for g in getattr(frame, "geoms", [frame]) if isinstance(g, Polygon)):
+        hole = Polygon(poly.exterior).difference(frame)
+        for g in getattr(hole, "geoms", [hole]):
+            if isinstance(g, Polygon) and g.area > KC_APERTURE_AREA_MIN_MM2:
+                apertures.append(g)
+    if not apertures:
+        return [_kc_finding(
+            kc, "unverified", {"reason": "no_window_aperture", "kc_id": kc.id},
+            "the window part must have an opening when seen along view_axis",
+            f"KC {kc.id!r}: no opening was found in {kc.parts[0]!r} along view_axis; check view_axis and the part.",
+            None)]
+    worst = 0.0
+    worst_region = None
+    for aperture in apertures:
+        inside = aperture.intersection(solid)
+        # 理由: 開口の両端から別々に入る部品では交わりが離れた領域に分かれる。まとめて測ると、領域の間まではみ出し量に数える
+        for region in getattr(inside, "geoms", [inside]):
+            if not isinstance(region, Polygon) or region.area <= KC_APERTURE_AREA_MIN_MM2:
+                continue
+            lo, _, hi, _ = region.bounds
+            if hi - lo > worst:
+                worst, worst_region = hi - lo, region
+    limit = kc.max_mm if kc.max_mm is not None else KC_WINDOW_DEFAULT_MAX_MM
+    if worst_region is None or worst <= limit + BOUNDARY_EPS:
+        return []
+    c = worst_region.representative_point()
+    t = sum(((window.aabb_min_mm[i] + window.aabb_max_mm[i]) / 2.0) * kc.view_axis[i] for i in range(3))
+    point = [c.x * u[i] + c.y * w[i] + t * kc.view_axis[i] for i in range(3)]
+    measured: Dict[str, object] = {
+        "check": "window_aperture",
+        "kc_id": kc.id,
+        "protrusion_mm": _f(worst),
+        "limit_mm": _f(limit),
+        "view_axis": list(kc.view_axis),
+        "measure_axis": list(kc.measure_axis),
+    }
+    # 理由: 窓の面で切ると、窓の後ろにある部品が断面に写らない。見る向きと測る向きの両方を含む面なら、窓の縁とはみ出した部品が並んで写る
+    across = _axis_name((
+        kc.view_axis[1] * u[2] - kc.view_axis[2] * u[1],
+        kc.view_axis[2] * u[0] - kc.view_axis[0] * u[2],
+        kc.view_axis[0] * u[1] - kc.view_axis[1] * u[0],
+    ))
+    if across is not None:
+        measured["section_plane"] = across
+    return [_kc_finding(
+        kc, "blocker" if kc.max_mm is not None else "advisory", measured,
+        f"protrusion into the window <= {limit} mm",
+        f"{kc.parts[1]!r} shows {worst:.2f} mm into the window of {kc.parts[0]!r} (limit {limit} mm): move or "
+        "shorten it, or enlarge the frame, so that it stays behind the window edge.",
+        _on_section(kc, point))]
+
+
+def _kc_clearance(assembly: "LoadedAssembly", kc: KeyCharacteristic) -> List[CheckFinding]:
+    import numpy as np
+
+    a, b = (assembly.part_map[k] for k in kc.parts)
+    if kc.measure_axis is not None:
+        axis = np.asarray(kc.measure_axis, dtype=float)
+        pa = np.asarray(a.trimesh_mesh.vertices, dtype=float) @ axis
+        pb = np.asarray(b.trimesh_mesh.vertices, dtype=float) @ axis
+        if pa.mean() <= pb.mean():
+            lo_end, hi_start = float(pa.max()), float(pb.min())
+        else:
+            lo_end, hi_start = float(pb.max()), float(pa.min())
+        gap = hi_start - lo_end
+        centre = [(a.aabb_min_mm[i] + a.aabb_max_mm[i] + b.aabb_min_mm[i] + b.aabb_max_mm[i]) / 4.0 for i in range(3)]
+        shift = (lo_end + hi_start) / 2.0 - float(np.dot(centre, axis))
+        location: Optional[Vec3] = _pt(centre[i] + shift * axis[i] for i in range(3))
+        method = "axis_projection"
+    else:
+        from mnx_core.checks_core import _surface_gap
+
+        gap, location, method = _surface_gap(a, b, None)
+    low, high, severity = None, None, "blocker"
+    if kc.target_mm is not None:
+        low, high = kc.target_mm
+        severity = "advisory"
+    if kc.min_mm is not None:
+        low = kc.min_mm if low is None else max(low, kc.min_mm)
+    if kc.max_mm is not None:
+        high = kc.max_mm if high is None else min(high, kc.max_mm)
+    if kc.min_mm is not None or kc.max_mm is not None:
+        severity = "blocker"
+    below = low is not None and gap < low - BOUNDARY_EPS
+    above = high is not None and gap > high + BOUNDARY_EPS
+    if not (below or above):
+        return []
+    measured: Dict[str, object] = {
+        "check": "clearance_range",
+        "kc_id": kc.id,
+        "clearance_mm": _f(gap),
+        "low_mm": None if low is None else _f(low),
+        "high_mm": None if high is None else _f(high),
+        "method": method,
+    }
+    return [_kc_finding(
+        kc, severity, measured, f"{low} <= clearance <= {high} mm",
+        f"The clearance between {kc.parts[0]!r} and {kc.parts[1]!r} is {gap:.3f} mm, outside "
+        f"[{low}, {high}] mm: move the parts or change their size.",
+        None if location is None else _on_section(kc, location))]
+
+
+def _k0_kc(assembly: "LoadedAssembly", context: AuditContext) -> List[CheckFinding]:
     pending = sorted(
         (
             kc for kc in context.kcs
@@ -321,17 +511,18 @@ def _k0_kc(context: AuditContext) -> List[CheckFinding]:
     )
     if not pending:
         return []
-    return [CheckFinding(
-        id="K0-kc",
-        severity="unverified",
-        parts=_parts(*(p for kc in pending for p in kc.parts)),
-        measured={"reason": "kc_check_not_available", "kc_ids": [kc.id for kc in pending]},
-        rule={"source": K0_SOURCE, "limit": "KC ranges and window apertures are measured by K0-kc"},
-        suggested_action=(
-            "K0-kc (KC ranges and window apertures) is not in this version yet: check these KCs on a section "
-            "view by hand until it is."
-        ),
-    )]
+    skipped, findings = _screen(
+        assembly, context, "K0-kc", K0_SOURCE, "KC ranges and window apertures are measured on valid meshes",
+        "kc_ids", [(kc.id, kc.parts) for kc in pending],
+    )
+    for kc in pending:
+        if set(kc.parts) & skipped:
+            continue
+        if kc.kind == "window_aperture":
+            findings.extend(_kc_window(assembly, kc))
+        else:
+            findings.extend(_kc_clearance(assembly, kc))
+    return findings
 
 
 def check_k0(assembly: "LoadedAssembly", context: AuditContext) -> Sequence[CheckFinding]:
@@ -347,7 +538,7 @@ def check_k0(assembly: "LoadedAssembly", context: AuditContext) -> Sequence[Chec
                 "(or set tier 2 / 3) so that K0 can check the function and interfaces."
             ),
         )]
-    return _k0_homing(context) + _k0_io(context) + _k0_bearing(context) + _k0_drive(context) + _k0_kc(context)
+    return _k0_homing(context) + _k0_io(context) + _k0_bearing(context) + _k0_drive(context) + _k0_kc(assembly, context)
 
 
 def _fastener_finding(
