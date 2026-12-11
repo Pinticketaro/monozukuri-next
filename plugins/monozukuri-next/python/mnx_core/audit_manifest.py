@@ -40,6 +40,8 @@ DEFAULT_SWEEP_CLEARANCE_MIN_MM = 2.5
 DEFAULT_THT_LEAD_MM = 3.5
 DEFAULT_MAX_WALL_RECESS_MM = 1.5
 IO_PLUG_TONGUE_MAX_LEN_MM = 3.0
+# 理由: #6 仕様書 §2-3 (2)。direction の無い box は x・y・z に沿って置くので、長さの軸（û）は +z になる。up_axis の平行の検査と、チェッカーの基底の両方でこの値を使う
+DEFAULT_KEEPOUT_DIRECTION: Vec3 = (0.0, 0.0, 1.0)
 # 理由: up_axis が挿抜方向とほぼ平行だと右手系の基底が定まらないため、内積の絶対値がこれを超える指定を拒む（仕様書 §2-1 (2) と #6 §2-3）
 PARALLEL_DOT_LIMIT = 0.99
 CLR_FIT_GUIDELINE_SOURCE = "guideline:dfm-rules.md#fdm-locating-fit"
@@ -902,11 +904,6 @@ def _list_items(r: _Reader, label: str, raw: object) -> List[Tuple[str, object]]
     return [(f"{label}[{i}]", v) for i, v in enumerate(raw)]
 
 
-def _check_up_axis(r: _Reader, label: str, direction: Optional[Vec3], up_axis: Optional[Vec3]) -> None:
-    if direction is not None and up_axis is not None and abs(_dot(direction, up_axis)) > PARALLEL_DOT_LIMIT:
-        r.err(f"{label}.up_axis", f"is (nearly) parallel to direction (|dot| > {PARALLEL_DOT_LIMIT})")
-
-
 def _parse_keepouts(r: _Reader, raw: object, interfaces: Sequence[ExternalInterface]) -> Tuple[Keepout, ...]:
     out: List[Keepout] = []
     ids: List[Optional[str]] = []
@@ -947,7 +944,11 @@ def _parse_keepouts(r: _Reader, raw: object, interfaces: Sequence[ExternalInterf
                     direction = iface_dirs[interface_id]
                 else:
                     r.err(f"{label}.direction", "is required for io_plug (or give interface_id of an external_interfaces entry)")
-            _check_up_axis(r, label, direction, up_axis)
+            box_default = shape_ok == "box" and kind != "io_plug" and item.get("direction") is None
+            axis = DEFAULT_KEEPOUT_DIRECTION if box_default else direction
+            if axis is not None and up_axis is not None and abs(_dot(axis, up_axis)) > PARALLEL_DOT_LIMIT:
+                against = "the default direction +z of a box without direction" if box_default else "direction"
+                r.err(f"{label}.up_axis", f"is (nearly) parallel to {against} (|dot| > {PARALLEL_DOT_LIMIT})")
             recess = r.num(f"{label}.max_wall_recess_mm", item.get("max_wall_recess_mm", DEFAULT_MAX_WALL_RECESS_MM), ge=0.0)
             fields.update(direction=direction, up_axis=up_axis)
             if shape_ok == "box":

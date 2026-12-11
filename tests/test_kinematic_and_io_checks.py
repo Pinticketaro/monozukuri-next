@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ast
+import dataclasses
 import math
 import subprocess
 import sys
@@ -9,6 +10,7 @@ import tempfile
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 TESTS_DIR = Path(__file__).resolve().parent
@@ -31,6 +33,7 @@ from mnx_core import checks_report as cr
 from mnx_core.library_store import MATERIAL_CATEGORIES
 from mnx_core.params_dag import CheckFinding
 from mnx_pro import checks_function_fastener_rot as pro
+from mnx_pro import checks_keepout_pcb as kp
 
 from cad_delegation import CadDelegation, main
 
@@ -48,18 +51,22 @@ def _ctx(**doc: Any) -> am.AuditContext:
     return am.build_audit_context_from_manifest({"schema_version": 1, **doc})
 
 
-def _stub_assembly(*keys: str, invalid: Sequence[str] = ()) -> Any:
+def _stub_boxes(boxes: Dict[str, Tuple[Sequence[float], Sequence[float]]], invalid: Sequence[str] = ()) -> Any:
     parts = tuple(
         types.SimpleNamespace(
             part_key=k,
             manifold_valid=k not in invalid,
             manifold_status="NotManifold" if k in invalid else "NoError",
-            aabb_min_mm=(0.0, 0.0, 0.0),
-            aabb_max_mm=(1.0, 1.0, 1.0),
+            aabb_min_mm=tuple(float(c) for c in lo),
+            aabb_max_mm=tuple(float(c) for c in hi),
         )
-        for k in keys
+        for k, (lo, hi) in boxes.items()
     )
     return types.SimpleNamespace(parts=parts, part_map={p.part_key: p for p in parts})
+
+
+def _stub_assembly(*keys: str, invalid: Sequence[str] = ()) -> Any:
+    return _stub_boxes({k: ((0.0, 0.0, 0.0), (1.0, 1.0, 1.0)) for k in keys}, invalid=invalid)
 
 
 def _kinds(findings: Sequence[CheckFinding]) -> List[Tuple[str, str, Optional[object]]]:
@@ -104,17 +111,23 @@ class ProRegistryAndMetadataTests(unittest.TestCase):
         self.assertEqual(first, second)
         self.assertEqual(cr.list_checkers("pro"), listed_once)
         self.assertEqual(first, tuple(cr.get_checker(check_id) for check_id, _ in mnx_pro.PRO_CHECKERS))
-        self.assertEqual([s.check_id for s in first], ["K0", "K3", "K9-rot"])
-        self.assertEqual([s.runner for s in first], [pro.check_k0, pro.check_k3, pro.check_k9_rot])
+        implemented = ["K0", "K2", "K2-io", "K3", "K6", "K9-rot"]
+        self.assertEqual([s.check_id for s in first], implemented)
+        self.assertEqual([s.runner for s in first], [pro.check_k0, kp.check_k2, kp.check_k2_io, pro.check_k3,
+                                                     kp.check_k6, pro.check_k9_rot])
         self.assertTrue(all(s.tier == "pro" and not s.requires_manifest for s in first))
         self.assertTrue(set(s.check_id for s in first) <= set(cr.PRO_CHECK_IDS))
         listed = [s.check_id for s in cr.list_checkers("pro")]
-        self.assertTrue({"K0", "K3", "K9-rot"} <= set(listed))
-        self.assertFalse({"K0", "K3", "K9-rot"} & {s.check_id for s in cr.list_checkers("free")})
+        self.assertTrue(set(implemented) <= set(listed))
+        self.assertEqual([c for c in listed if c in implemented], implemented)
+        self.assertFalse(set(implemented) & {s.check_id for s in cr.list_checkers("free")})
         for check_id, tier, runner, needs in (
             ("K0", "pro", lambda a, c: [], False),
             ("K3", "free", pro.check_k3, False),
             ("K9-rot", "pro", pro.check_k9_rot, True),
+            ("K2", "pro", kp.check_k2_io, False),
+            ("K2-io", "free", kp.check_k2_io, False),
+            ("K6", "pro", kp.check_k6, True),
         ):
             with self.subTest(check_id=check_id, tier=tier):
                 with self.assertRaises(ValueError):
@@ -460,6 +473,125 @@ class ProRegistryAndMetadataTests(unittest.TestCase):
                 )])
 
 
+def _unverified_rows(findings: Sequence[CheckFinding]) -> List[Tuple[str, str, Dict[str, Any]]]:
+    return sorted((f.id, f.measured["reason"], dict(f.measured)) for f in findings if f.severity == "unverified")
+
+
+class KeepoutPcbBoundaryTests(unittest.TestCase):
+    PLUG = {"id": "usb_c", "kind": "io_plug", "shape": "stepped_prism", "origin_mm": [0, 0, 0], "direction": [0, 1, 0],
+            "tongue_size_mm": [8.4, 2.6, 6.65], "overmold_size_mm": [12.4, 6.6, 20.0]}
+
+    def test_tc15_keepout_and_pcb_manifest_errors_missing_parts_and_unverified(self) -> None:
+        tool = {"id": "tool", "kind": "tool_access", "shape": "cylinder", "origin_mm": [0, 0, 0], "axis": [0, 0, 1],
+                "length_mm": 10.0, "diameter_mm": 6.0}
+        for name, keepout, field in (
+            ("io_plug zero direction", {**self.PLUG, "direction": [0, 0, 0]}, "direction"),
+            ("tongue wider than overmold", {**self.PLUG, "tongue_size_mm": [13.0, 2.6, 6.65]}, "tongue_size_mm"),
+            ("tongue taller than overmold", {**self.PLUG, "tongue_size_mm": [8.4, 7.0, 6.65]}, "tongue_size_mm"),
+            ("io_plug up_axis parallel", {**self.PLUG, "up_axis": [0, -1, 0]}, "up_axis"),
+            ("io_plug as cylinder", {**tool, "kind": "io_plug"}, "shape"),
+            ("tool_access zero axis", {**tool, "axis": [0, 0, 0]}, "axis"),
+            ("box size not positive", {"id": "b", "kind": "cots_max", "shape": "box", "origin_mm": [0, 0, 0],
+                                       "size_mm": [10, 0, 5]}, "size_mm"),
+            ("box up_axis along the default +z direction", {"id": "b", "kind": "cots_max", "shape": "box",
+                                                             "origin_mm": [0, 0, 0], "size_mm": [4, 4, 4],
+                                                             "up_axis": [0, 0, -1]}, "up_axis"),
+        ):
+            with self.subTest(case=name):
+                errors = am.validate_audit_manifest({"schema_version": 1, "keepouts": [keepout]})
+                self.assertTrue(any(field in e for e in errors), errors)
+                if "default +z" in name:
+                    self.assertTrue(any("default direction +z" in e for e in errors), errors)
+                with self.assertRaises(am.AuditManifestValidationError):
+                    _ctx(keepouts=[keepout])
+
+        empty = _stub_boxes({})
+        no_pcb = list(kp.check_k6(empty, _ctx()))
+        self.assertEqual(_unverified_rows(no_pcb), [("K6", "pcb_not_declared", {"reason": "pcb_not_declared"})])
+        self.assertEqual(cr.assemble_checks_report("v01", no_pcb, ["K6"])["summary"]["pass"], 0)
+        for name, parts in (("is_pcb false", {"bracket": {"is_pcb": False}}),
+                            ("only a reference board", {"dev_board": {"is_pcb": True, "is_reference": True}})):
+            with self.subTest(declared=name):
+                self.assertEqual(list(kp.check_k6(empty, _ctx(parts=parts))), [])
+        usb = {"id": "usb_c", "part": "driver_pcb", "kind": "usb_c", "direction": [0, 1, 0]}
+        for check, doc, expected in (
+            (kp.check_k2, {}, ("K2", "keepouts_not_declared")),
+            (kp.check_k2, {"keepouts": [self.PLUG]}, ("K2", "keepouts_not_declared")),
+            (kp.check_k2_io, {}, ("K2-io", "io_plugs_not_declared")),
+            (kp.check_k2_io, {"external_interfaces": [usb], "keepouts": [tool]}, ("K2-io", "io_plugs_not_declared")),
+        ):
+            with self.subTest(check=expected[0], doc=sorted(doc)):
+                findings = list(check(empty, _ctx(**doc)))
+                self.assertEqual([(f.id, f.severity, f.measured["reason"]) for f in findings], [(*expected[:1], "unverified", expected[1])])
+                self.assertEqual(cr.assemble_checks_report("v01", findings, [expected[0]])["summary"]["pass"], 0)
+                if expected[0] == "K2-io":
+                    self.assertEqual(findings[0].measured["external_interface_ids"], ["usb_c"] if "external_interfaces" in doc else [])
+
+        unit = ((0, 0, 0), (10, 10, 10))
+        far = ((100, 100, 100), (110, 110, 110))
+        named = {**tool, "id": "named", "parent_part": "ghost_parent", "exclude_parts": ["ghost_cable", "desk"]}
+        flat = {"id": "flat", "kind": "cots_max", "shape": "box", "origin_mm": [5, 5, 5], "size_mm": [4, 4, 4],
+                "up_axis": [0, 1, 0]}
+        reach = {**tool, "id": "reach", "origin_mm": [5, 5, 0]}
+        assembly = _stub_boxes({"frame": ((20, 20, 20), (30, 30, 30)), "cracked": unit, "far_cracked": far},
+                               invalid=("cracked", "far_cracked"))
+        parsed = _ctx(parts={"desk": {"is_reference": True}}, keepouts=[named, flat, reach])
+        context = dataclasses.replace(parsed, keepouts=tuple(
+            dataclasses.replace(k, size_mm=None) if k.id == "flat" else k for k in parsed.keepouts))
+        findings = list(kp.check_k2(assembly, context))
+        self.assertTrue(all(f.severity == "unverified" for f in findings))
+        self.assertEqual(_unverified_rows(findings), [
+            ("K2", "invalid_manifold", {"reason": "invalid_manifold", "manifold_status": {"cracked": "NotManifold"},
+                                        "keepout_ids": ["reach"]}),
+            ("K2", "keepout_shape_undefined", {"reason": "keepout_shape_undefined", "keepout_ids": ["flat"]}),
+            ("K2", "referenced_part_not_loaded", {"reason": "referenced_part_not_loaded",
+                                                  "missing_parts": ["ghost_cable", "ghost_parent"],
+                                                  "keepout_ids": ["named"]}),
+        ])
+        self.assertEqual(cr.assemble_checks_report("v01", findings, ["K2"])["summary"]["pass"], 0)
+        plug = {**self.PLUG, "origin_mm": [5, 5, 5], "parent_part": "ghost_pcb"}
+        self.assertEqual(_unverified_rows(kp.check_k2_io(assembly, _ctx(keepouts=[plug]))), [
+            ("K2-io", "referenced_part_not_loaded", {"reason": "referenced_part_not_loaded",
+                                                     "missing_parts": ["ghost_pcb"], "keepout_ids": ["usb_c"]}),
+        ])
+        self.assertEqual(_unverified_rows(kp.check_k2_io(assembly, _ctx(keepouts=[{**plug, "parent_part": None}]))), [
+            ("K2-io", "invalid_manifold", {"reason": "invalid_manifold", "manifold_status": {"cracked": "NotManifold"},
+                                           "keepout_ids": ["usb_c"]}),
+        ])
+
+        board_box = ((0, 0, 10), (50, 40, 11.6))
+        parts = {
+            "main_pcb": {"is_pcb": True, "pcb_exclude_parts": ["standoff"]},
+            "aux_pcb": {"is_pcb": True, "pcb_exclude_parts": ["ghost_screw"]},
+            "metal_lid": {"is_conductive": True},
+            "metal_rail": {"is_conductive": True},
+        }
+        stubs = {
+            "main_pcb": board_box, "aux_pcb": ((200, 0, 0), (210, 10, 1.6)), "standoff": ((0, 0, 6.5), (6, 6, 10)),
+            "case_floor": ((-5, -5, 4), (55, 45, 6.6)), "metal_lid": ((0, 0, 12.6), (50, 40, 13.6)),
+            "metal_rail": ((0, 60, 10), (50, 62, 11.6)), "far_wall": ((0, 0, -20), (50, 40, -18)),
+        }
+        cracked = _stub_boxes(stubs, invalid=("case_floor", "metal_lid", "far_wall", "metal_rail"))
+        findings = list(kp.check_k6(cracked, _ctx(parts=parts)))
+        self.assertTrue(all(f.severity == "unverified" for f in findings))
+        self.assertEqual(_unverified_rows(findings), [
+            ("K6", "invalid_manifold", {"reason": "invalid_manifold",
+                                        "manifold_status": {"case_floor": "NotManifold", "metal_lid": "NotManifold"},
+                                        "board_ids": ["main_pcb"]}),
+            ("K6", "referenced_part_not_loaded", {"reason": "referenced_part_not_loaded",
+                                                  "missing_parts": ["ghost_screw"], "board_ids": ["aux_pcb"]}),
+        ])
+        no_board = _stub_boxes({k: v for k, v in stubs.items() if k != "main_pcb"})
+        rows = _unverified_rows(kp.check_k6(no_board, _ctx(parts={**parts, "ghost_plate": {"is_conductive": True}})))
+        self.assertEqual(rows[0][2]["missing_parts"], ["ghost_plate", "ghost_screw", "main_pcb"])
+        self.assertEqual(rows[0][2]["board_ids"], ["aux_pcb", "main_pcb"])
+        bad_board = _stub_boxes(stubs, invalid=("main_pcb",))
+        self.assertEqual(_unverified_rows(kp.check_k6(bad_board, _ctx(parts={"main_pcb": parts["main_pcb"]}))), [
+            ("K6", "invalid_manifold", {"reason": "invalid_manifold", "manifold_status": {"main_pcb": "NotManifold"},
+                                        "board_ids": ["main_pcb"]}),
+        ])
+
+
 def _labelled(name: str, shape: Any) -> Any:
     shape.label = name
     return shape
@@ -516,8 +648,7 @@ def _drive_joint(**overrides: Any) -> Dict[str, Any]:
     return joint
 
 
-@CAD.case
-class KinematicCadTests(unittest.TestCase):
+class _StepFixture(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.base = Path(self._tmp.name)
@@ -528,6 +659,9 @@ class KinematicCadTests(unittest.TestCase):
     def _assembly(self, named: Sequence[Tuple[str, Any]], name: str = "asm") -> Any:
         return gio.load_assembly(_write_step(self.base / f"{name}.step", named))
 
+
+@CAD.case
+class KinematicCadTests(_StepFixture):
     def test_sweep_threshold_matches_core(self) -> None:
         self.assertEqual(pro.V_SWEEP_MIN_MM3, cc.V_SWEEP_MIN_MM3)
 
@@ -655,12 +789,279 @@ class KinematicCadTests(unittest.TestCase):
                          [("K9-rot", "unverified", "set_screw_geometry_missing", ["flat_normal"])])
 
 
-CAD_TEST_CLASSES = (KinematicCadTests,)
+def _close(a: Optional[Sequence[float]], b: Sequence[float], tol: float = 1e-3) -> bool:
+    return a is not None and all(math.isclose(x, y, abs_tol=tol) for x, y in zip(a, b))
+
+
+def _by_keepout(findings: Sequence[CheckFinding]) -> Dict[str, CheckFinding]:
+    return {f.measured["keepout_id"]: f for f in findings}
+
+
+def _battery_case(rib_x0: float, wall_x0: float, wall_y0: float) -> Any:
+    return (
+        _slab(0, wall_x0 + 2, 0, wall_y0 + 2, 0, 2)
+        + _slab(wall_x0, wall_x0 + 2, 0, wall_y0 + 2, 2, 30)
+        + _slab(0, wall_x0 + 2, wall_y0, wall_y0 + 2, 2, 30)
+        + _slab(rib_x0, rib_x0 + 4, 0, 12, 2, 15)
+    )
+
+
+def _usb_parts(wall_y0: float, wall_y1: float) -> List[Tuple[str, Any]]:
+    wall = _slab(-30, 30, wall_y0, wall_y1, -10, 20) - _slab(-5, 5, wall_y0 - 1, wall_y1 + 1, -0.9, 4.1)
+    return [
+        ("case_back", wall),
+        ("usb_receptacle", _slab(-4.5, 4.5, -7.5, 0, 0, 3.2)),
+        ("driver_pcb", _slab(-20, 20, -30, -1.5, -1.6, 0)),
+    ]
+
+
+def _board_parts(case_top: float, *extra: Tuple[str, Any]) -> List[Tuple[str, Any]]:
+    standoffs = [(f"standoff_{i}", Pos(x, y, 0) * _column(3.0, case_top, 10.0))
+                 for i, (x, y) in enumerate(((5, 5), (45, 5), (5, 35), (45, 35)), start=1)]
+    return [("main_pcb", _slab(0, 50, 0, 40, 10, 11.6)), ("case", _slab(-5, 55, -5, 45, case_top - 2.6, case_top)),
+            *standoffs, *extra]
+
+
+STANDOFFS = ["standoff_1", "standoff_2", "standoff_3", "standoff_4"]
+
+
+@CAD.case
+class KeepoutPcbCadTests(_StepFixture):
+    def test_keepout_thresholds_match_core(self) -> None:
+        self.assertEqual(kp.V_STATIC_MIN_MM3, cc.V_STATIC_MIN_MM3)
+        self.assertEqual(kp.DISTANCE_EPS_MM, cc.DISTANCE_EPS_MM)
+
+    def test_tc10_k2_cots_max_wire_bend_and_slack_bay(self) -> None:
+        keepouts = [
+            {"id": "battery_max", "kind": "cots_max", "shape": "box", "origin_mm": [15, 20, 12.5],
+             "size_mm": [30, 20, 21], "parent_part": "battery"},
+            {"id": "wire_bend", "kind": "wire_bend", "shape": "cylinder", "origin_mm": [50, 20, 10], "axis": [1, 0, 0],
+             "length_mm": 10, "diameter_mm": 8},
+            {"id": "slack", "kind": "wire_slack_bay", "shape": "box", "origin_mm": [45, 35, 10], "size_mm": [8, 6, 6],
+             "direction": [1, 0, 0], "up_axis": [0, 0, 1]},
+        ]
+        battery = ("battery", Pos(15, 20, 2) * _column(8.0, 0.0, 18.0))
+        flawed = self._assembly([("case", _battery_case(28, 58, 38)), battery], name="flawed")
+        findings = list(kp.check_k2(flawed, _ctx(keepouts=keepouts)))
+        self.assertEqual(_ids(findings), [("K2", "blocker")] * 3)
+        got = _by_keepout(findings)
+        segments = kp._circle_segments(4.0)
+        polygon_area = segments / 2.0 * 16.0 * math.sin(2.0 * math.pi / segments)
+        for kid, parts, volume, location in (
+            ("battery_max", ("battery", "case"), 52.0, (29.0, 11.0, 8.5)),
+            ("slack", ("case",), 36.0, (45.0, 38.5, 10.0)),
+            ("wire_bend", ("case",), 2.0 * polygon_area, (59.0, 20.0, 10.0)),
+        ):
+            with self.subTest(keepout=kid):
+                self.assertEqual(got[kid].parts, parts)
+                self.assertEqual(got[kid].measured["colliding_part"], "case")
+                self.assertAlmostEqual(got[kid].measured["intersection_volume_mm3"], volume, places=2)
+                self.assertTrue(_close(got[kid].location_mm, location), got[kid].location_mm)
+        self.assertGreater(2.0 * polygon_area, 0.99 * 2.0 * math.pi * 16.0)
+        report = cr.assemble_checks_report("v01", findings, ["K2"])
+        self.assertEqual((report["summary"]["blocker"], report["summary"]["pass"]), (3, 0))
+        self.assertTrue(all(f["resolution_mode"] == "design_decision" for f in report["findings"]))
+        fixed = self._assembly([("case", _battery_case(32, 62, 42)), battery], name="fixed")
+        self.assertEqual(list(kp.check_k2(fixed, _ctx(keepouts=keepouts))), [])
+
+    def test_tc11_k2_tool_access_hits_a_neighbouring_drum_not_only_the_case(self) -> None:
+        import manifold3d
+
+        tilt = [0.5, 0.0, math.sqrt(0.75)]
+        tool = {"id": "socket", "kind": "tool_access", "shape": "cylinder", "origin_mm": [0, 0, 8], "axis": tilt,
+                "length_mm": 80, "diameter_mm": 14, "parent_part": "frame", "exclude_parts": ["m5_nut"]}
+        base = [("frame", _slab(-20, 20, -20, 20, 0, 10)), ("m5_nut", _column(4.6, 10.0, 14.0)),
+                ("shelf", _slab(-50, 80, -20, 20, 60, 62))]
+        drum = Pos(22, 0, 40) * Rot(90, 0, 0) * Cylinder(8.0, 20.0)
+        parts = {"shelf": {"is_reference": True}}
+        blocked = self._assembly(base + [("drum_a", drum)], name="blocked")
+        findings = list(kp.check_k2(blocked, _ctx(parts=parts, keepouts=[tool])))
+        self.assertEqual(_ids(findings), [("K2", "blocker")])
+        self.assertEqual((findings[0].parts, findings[0].measured["colliding_part"]), (("drum_a", "frame"), "drum_a"))
+        self.assertGreater(findings[0].measured["intersection_volume_mm3"], 1.0)
+        loc = findings[0].location_mm
+        self.assertLessEqual(math.hypot(loc[0] - 22.0, loc[2] - 40.0), 8.0)
+        rel = [loc[0], loc[1], loc[2] - 8.0]
+        along = sum(rel[i] * tilt[i] for i in range(3))
+        self.assertLessEqual(math.sqrt(sum((rel[i] - along * tilt[i]) ** 2 for i in range(3))), 7.0)
+
+        clear = self._assembly(base, name="clear")
+        context = _ctx(parts=parts, keepouts=[tool])
+        self.assertEqual(list(kp.check_k2(clear, context)), [])
+        solid = kp._shape_solid(manifold3d, kp._keepout_shape(context.keepouts[0], kp._diagonal(clear)))
+        for key in ("frame", "m5_nut", "shelf"):
+            with self.subTest(really_overlaps=key):
+                self.assertGreater((solid ^ clear.part_map[key].manifold).volume(), 1.0)
+        for name, doc, colliding in (
+            ("nut not excluded", {"parts": parts, "keepouts": [{**tool, "exclude_parts": []}]}, "m5_nut"),
+            ("shelf not a reference", {"keepouts": [tool]}, "shelf"),
+            ("no parent_part", {"parts": parts, "keepouts": [{**tool, "parent_part": None}]}, "frame"),
+        ):
+            with self.subTest(case=name):
+                findings = list(kp.check_k2(clear, _ctx(**doc)))
+                self.assertEqual([(f.id, f.severity, f.measured["colliding_part"]) for f in findings],
+                                 [("K2", "blocker", colliding)])
+        straight = {**tool, "origin_mm": [0, 0, 14], "axis": [0, 0, 1], "length_mm": 40, "exclude_parts": []}
+        moved = self._assembly(base[:2] + [("drum_a", Pos(40, 0, 30) * Rot(90, 0, 0) * Cylinder(8.0, 20.0))],
+                               name="moved")
+        self.assertEqual(list(kp.check_k2(moved, _ctx(keepouts=[straight]))), [])
+        self.assertEqual(list(kp.check_k2(moved, _ctx(keepouts=[tool]))), [])
+
+    def test_tc12_k2_io_stepped_plug_recess_and_parallel_up_axis(self) -> None:
+        plug = {"id": "usb_c", "kind": "io_plug", "shape": "stepped_prism", "origin_mm": [0, 0, 1.6],
+                "direction": [0, 1, 0], "up_axis": [0, 0, 1], "tongue_size_mm": [8.4, 2.6, 6.65],
+                "overmold_size_mm": [12.4, 6.6, 20.0], "parent_part": "driver_pcb", "interface_id": "usb_c"}
+        usb = {"id": "usb_c", "part": "driver_pcb", "kind": "usb_c", "direction": [0, 1, 0]}
+        box_plug = {k: v for k, v in plug.items() if k not in ("shape", "tongue_size_mm", "overmold_size_mm")}
+        box_plug.update(shape="box", size_mm=[12.4, 6.6, 20.0])
+        recessed = self._assembly(_usb_parts(21.5, 23.5), name="recessed")
+        span = kp._diagonal(recessed)
+        for name, keepout in (("stepped_prism", plug), ("box from library_store", box_plug)):
+            with self.subTest(shape=name):
+                findings = list(kp.check_k2_io(recessed, _ctx(external_interfaces=[usb], keepouts=[keepout])))
+                self.assertEqual(_ids(findings), [("K2-io", "blocker")])
+                self.assertEqual(findings[0].parts, ("case_back", "driver_pcb"))
+                measured = findings[0].measured
+                self.assertAlmostEqual(measured["intersection_volume_mm3"], (12.4 * 6.6 - 10.0 * 5.0) * 2.0, places=2)
+                self.assertEqual((measured["interface_id"], measured["max_wall_recess_mm"]), ("usb_c", 1.5))
+                self.assertAlmostEqual(measured["plug_reach_mm"], span + 20.0, places=4)
+                self.assertTrue(_close(findings[0].location_mm, (0.0, 22.5, 1.6)), findings[0].location_mm)
+        self.assertEqual(list(pro.check_k0(recessed, _ctx(tier=3, external_interfaces=[usb], keepouts=[plug]))), [])
+
+        near = self._assembly(_usb_parts(-1.0, 1.0) + [("header", _slab(-3, 3, -14, -10, 0, 8))], name="near")
+        self.assertEqual(list(kp.check_k2_io(near, _ctx(keepouts=[plug]))), [])
+        for outer, recess, expected in ((1.4, None, []), (1.6, None, [("K2-io", "blocker")]), (1.6, 2.0, [])):
+            with self.subTest(outer_face_mm=outer, max_wall_recess_mm=recess):
+                wall = self._assembly(_usb_parts(outer - 2.0, outer), name="edge")
+                keepout = plug if recess is None else {**plug, "max_wall_recess_mm": recess}
+                findings = list(kp.check_k2_io(wall, _ctx(keepouts=[keepout])))
+                self.assertEqual(_ids(findings), expected)
+                if expected:
+                    self.assertAlmostEqual(findings[0].measured["intersection_volume_mm3"],
+                                           (12.4 * 6.6 - 10.0 * 5.0) * 0.1, places=2)
+        for up in ([0, 1, 0], [0.0, 0.995, math.sqrt(1 - 0.995 ** 2)]):
+            with self.subTest(up_axis=up):
+                errors = am.validate_audit_manifest({"schema_version": 1, "keepouts": [{**plug, "up_axis": up}]})
+                self.assertTrue(any("up_axis" in e and "parallel" in e for e in errors), errors)
+                with self.assertRaises(am.AuditManifestValidationError):
+                    _ctx(keepouts=[{**plug, "up_axis": up}])
+
+    def test_tc13_k6_tht_leads_board_subtraction_and_lead_override(self) -> None:
+        pcb = {"is_pcb": True, "pcb_exclude_parts": STANDOFFS}
+        flawed = self._assembly(_board_parts(6.6), name="flawed")
+        findings = list(kp.check_k6(flawed, _ctx(parts={"main_pcb": pcb})))
+        self.assertEqual(_ids(findings), [("K6", "blocker")])
+        self.assertEqual(findings[0].parts, ("case", "main_pcb"))
+        measured = findings[0].measured
+        self.assertEqual((measured["check"], measured["colliding_part"], measured["tht_lead_mm"], measured["step_mm"]),
+                         ("tht_lead", "case", 3.5, 0.25))
+        self.assertEqual(measured["board_bottom_normal"], [0.0, 0.0, -1.0])
+        self.assertAlmostEqual(measured["intersection_volume_mm3"], 0.1 * 50 * 40, places=1)
+        self.assertTrue(_close(findings[0].location_mm, (25.0, 20.0, 6.55)), findings[0].location_mm)
+        unexcluded = list(kp.check_k6(flawed, _ctx(parts={"main_pcb": {"is_pcb": True}})))
+        self.assertEqual(sorted(f.measured["colliding_part"] for f in unexcluded), ["case"] + STANDOFFS)
+
+        label = ("label", _slab(10, 20, 10, 20, 9.97, 10.0))
+        display = ("display", _slab(5, 45, 5, 35, 11.6, 14.0))
+        fixed = self._assembly(_board_parts(6.0, label, display), name="fixed")
+        self.assertEqual(list(kp.check_k6(fixed, _ctx(parts={"main_pcb": pcb}))), [])
+        for name, extra in (("tht_lead_mm 0", {"tht_lead_mm": 0.0}), ("tht_lead_mm 3.0", {"tht_lead_mm": 3.0}),
+                            ("leads point up", {"board_bottom_normal": [0, 0, 1]})):
+            with self.subTest(case=name):
+                self.assertEqual(list(kp.check_k6(flawed, _ctx(parts={"main_pcb": {**pcb, **extra}}))), [])
+        for lead, expected in ((3.3, []), (3.45, [("K6", "blocker")])):
+            with self.subTest(tht_lead_mm=lead):
+                found = list(kp.check_k6(flawed, _ctx(parts={"main_pcb": {**pcb, "tht_lead_mm": lead}})))
+                self.assertEqual(_ids(found), expected)
+                if found:
+                    self.assertAlmostEqual(found[0].measured["intersection_volume_mm3"], 0.05 * 50 * 40, places=1)
+        thin = self._assembly([("main_pcb", _slab(0, 50, 0, 40, 10, 10.4)), ("case", _slab(-5, 55, -5, 45, 4.0, 6.6))],
+                              name="thin")
+        found = list(kp.check_k6(thin, _ctx(parts={"main_pcb": {"is_pcb": True}})))
+        self.assertEqual([(f.id, f.severity, f.measured["step_mm"]) for f in found], [("K6", "blocker", 0.2)])
+        self.assertAlmostEqual(found[0].measured["intersection_volume_mm3"], 0.1 * 50 * 40, places=1)
+        clip = ("clip", _slab(10, 20, 10, 20, 9.0, 9.5))
+        found = list(kp.check_k6(self._assembly(_board_parts(6.0, clip), name="clip"), _ctx(parts={"main_pcb": pcb})))
+        self.assertEqual([(f.id, f.severity, f.measured["colliding_part"]) for f in found], [("K6", "blocker", "clip")])
+        self.assertAlmostEqual(found[0].measured["intersection_volume_mm3"], 0.5 * 10 * 10, places=1)
+
+        real_slab = kp._tht_slab
+        diagonal = kp._diagonal(flawed)
+
+        def bounded_slab(m: Any, board: Any, normal: Any, lead: float) -> Any:
+            self.assertLessEqual(lead, diagonal + 1e-9)
+            return real_slab(m, board, normal, lead)
+
+        long_pcb = {"main_pcb": {**pcb, "tht_lead_mm": 1e6}}
+        with mock.patch.object(kp, "_tht_slab", side_effect=bounded_slab):
+            longest = list(kp.check_k6(flawed, _ctx(parts=long_pcb)))
+        reference = list(kp.check_k6(flawed, _ctx(parts={"main_pcb": {**pcb, "tht_lead_mm": 2 * diagonal}})))
+        self.assertEqual([(f.id, f.severity, f.measured["colliding_part"]) for f in longest],
+                         [("K6", "blocker", "case")])
+        self.assertEqual(longest[0].measured["tht_lead_mm"], 1e6)
+        self.assertAlmostEqual(longest[0].measured["intersection_volume_mm3"],
+                               reference[0].measured["intersection_volume_mm3"], places=3)
+        self.assertAlmostEqual(longest[0].measured["intersection_volume_mm3"], 2.6 * 50 * 40, places=1)
+
+        cover = ("top_cover", _slab(-5, 55, -5, 45, 15.0, 17.0))
+        upside = self._assembly(_board_parts(6.0, cover), name="upside")
+        self.assertEqual(list(kp.check_k6(upside, _ctx(parts={"main_pcb": pcb}))), [])
+        up = list(kp.check_k6(upside, _ctx(parts={"main_pcb": {**pcb, "board_bottom_normal": [0, 0, 1]}})))
+        self.assertEqual([(f.id, f.severity, f.measured["colliding_part"]) for f in up], [("K6", "blocker", "top_cover")])
+        self.assertTrue(_close(up[0].location_mm, (25.0, 20.0, 15.05)), up[0].location_mm)
+
+    def test_tc14_k6_clearance_to_a_conductive_part_without_insulator(self) -> None:
+        board = ("main_pcb", _slab(0, 50, 0, 40, 10, 11.6))
+
+        def lid(gap: float) -> Any:
+            return self._assembly([board, ("metal_lid", _slab(0, 50, 0, 40, 11.6 + gap, 12.6 + gap))], name="lid")
+
+        metal = {"is_conductive": True}
+        close = lid(1.0)
+        findings = list(kp.check_k6(close, _ctx(parts={"main_pcb": {"is_pcb": True}, "metal_lid": metal})))
+        self.assertEqual(_ids(findings), [("K6", "blocker")])
+        self.assertEqual(findings[0].parts, ("main_pcb", "metal_lid"))
+        measured = findings[0].measured
+        self.assertEqual((measured["check"], measured["conductive_part"], measured["includes_tht_slab"]),
+                         ("conductive_clearance", "metal_lid", True))
+        self.assertAlmostEqual(measured["min_clearance_mm"], 1.0, places=4)
+        self.assertAlmostEqual(findings[0].location_mm[2], 12.1, places=3)
+        for name, parts in (
+            ("has_insulator", {"main_pcb": {"is_pcb": True}, "metal_lid": {**metal, "has_insulator": True}}),
+            ("pcb_exclude_parts", {"main_pcb": {"is_pcb": True, "pcb_exclude_parts": ["metal_lid"]}, "metal_lid": metal}),
+            ("not conductive", {"main_pcb": {"is_pcb": True}, "metal_lid": {}}),
+        ):
+            with self.subTest(passes=name):
+                self.assertEqual(list(kp.check_k6(close, _ctx(parts=parts))), [])
+        for gap in (2.0, 1.5):
+            with self.subTest(gap_mm=gap):
+                self.assertEqual(list(kp.check_k6(lid(gap), _ctx(parts={"main_pcb": {"is_pcb": True},
+                                                                         "metal_lid": metal}))), [])
+        for gap, expected in ((1.5, []), (1.4, [("K6", "blocker")])):
+            with self.subTest(bracket_gap_mm=gap):
+                bracket = _slab(0, 53, 0, 40, 11.6 + gap, 12.6 + gap) + _slab(52, 53, 0, 40, 0, 11.6 + gap)
+                found = list(kp.check_k6(self._assembly([board, ("metal_bracket", bracket)], name=f"bracket_{gap}"),
+                                         _ctx(parts={"main_pcb": {"is_pcb": True}, "metal_bracket": metal})))
+                self.assertEqual(_ids(found), expected)
+                if found:
+                    self.assertAlmostEqual(found[0].measured["min_clearance_mm"], gap, places=4)
+        under =self._assembly([board, ("metal_plate", _slab(0, 50, 0, 40, 4.5, 5.5))], name="under")
+        parts = {"main_pcb": {"is_pcb": True}, "metal_plate": metal}
+        findings = list(kp.check_k6(under, _ctx(parts=parts)))
+        self.assertEqual([(f.id, f.severity, f.measured["check"]) for f in findings],
+                         [("K6", "blocker", "conductive_clearance")])
+        self.assertAlmostEqual(findings[0].measured["min_clearance_mm"], 1.0, places=4)
+        self.assertAlmostEqual(findings[0].location_mm[2], 6.0, places=3)
+        self.assertEqual(list(kp.check_k6(under, _ctx(parts={**parts, "main_pcb": {"is_pcb": True,
+                                                                                   "tht_lead_mm": 0.0}}))), [])
+
+
+CAD_TEST_CLASSES = (KinematicCadTests, KeepoutPcbCadTests)
 
 
 class DelegationTests(unittest.TestCase):
     def test_cad_tests_delegate_to_the_venv(self) -> None:
-        CAD.assert_delegates(self, CAD_TEST_CLASSES, min_tc_tests=4)
+        CAD.assert_delegates(self, CAD_TEST_CLASSES, min_tc_tests=9)
 
 
 if __name__ == "__main__":

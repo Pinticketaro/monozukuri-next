@@ -5,12 +5,16 @@ from typing import Tuple
 from mnx_core.checks_report import CheckerFn, CheckerSpec, register_checker
 
 from .checks_function_fastener_rot import check_k0, check_k3, check_k9_rot
+from .checks_keepout_pcb import check_k2, check_k2_io, check_k6
 
 __all__ = ["PRO_CHECKERS", "register_pro_checkers"]
 
 PRO_CHECKERS: Tuple[Tuple[str, CheckerFn], ...] = (
     ("K0", check_k0),
+    ("K2", check_k2),
+    ("K2-io", check_k2_io),
     ("K3", check_k3),
+    ("K6", check_k6),
     ("K9-rot", check_k9_rot),
 )
 
