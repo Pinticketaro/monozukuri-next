@@ -34,6 +34,7 @@ from mnx_core.library_store import MATERIAL_CATEGORIES
 from mnx_core.params_dag import CheckFinding
 from mnx_pro import checks_function_fastener_rot as pro
 from mnx_pro import checks_keepout_pcb as kp
+from mnx_pro import checks_play_assembly_sweep as ps
 
 from cad_delegation import CadDelegation, main
 
@@ -59,6 +60,7 @@ def _stub_boxes(boxes: Dict[str, Tuple[Sequence[float], Sequence[float]]], inval
             manifold_status="NotManifold" if k in invalid else "NoError",
             aabb_min_mm=tuple(float(c) for c in lo),
             aabb_max_mm=tuple(float(c) for c in hi),
+            volume_mm3=math.prod(float(h) - float(l) for l, h in zip(lo, hi)),
         )
         for k, (lo, hi) in boxes.items()
     )
@@ -111,10 +113,11 @@ class ProRegistryAndMetadataTests(unittest.TestCase):
         self.assertEqual(first, second)
         self.assertEqual(cr.list_checkers("pro"), listed_once)
         self.assertEqual(first, tuple(cr.get_checker(check_id) for check_id, _ in mnx_pro.PRO_CHECKERS))
-        implemented = ["K0", "K2", "K2-io", "K3", "K6", "K9-rot"]
+        implemented = list(cr.PRO_CHECK_IDS)
         self.assertEqual([s.check_id for s in first], implemented)
         self.assertEqual([s.runner for s in first], [pro.check_k0, kp.check_k2, kp.check_k2_io, pro.check_k3,
-                                                     kp.check_k6, pro.check_k9_rot])
+                                                     ps.check_k4, ps.check_k5, kp.check_k6, pro.check_k9_rot,
+                                                     ps.check_k10_sweep])
         self.assertTrue(all(s.tier == "pro" and not s.requires_manifest for s in first))
         self.assertTrue(set(s.check_id for s in first) <= set(cr.PRO_CHECK_IDS))
         listed = [s.check_id for s in cr.list_checkers("pro")]
@@ -128,6 +131,9 @@ class ProRegistryAndMetadataTests(unittest.TestCase):
             ("K2", "pro", kp.check_k2_io, False),
             ("K2-io", "free", kp.check_k2_io, False),
             ("K6", "pro", kp.check_k6, True),
+            ("K4", "pro", ps.check_k5, False),
+            ("K5", "free", ps.check_k5, False),
+            ("K10-sweep", "pro", ps.check_k10_sweep, True),
         ):
             with self.subTest(check_id=check_id, tier=tier):
                 with self.assertRaises(ValueError):
@@ -590,6 +596,151 @@ class KeepoutPcbBoundaryTests(unittest.TestCase):
             ("K6", "invalid_manifold", {"reason": "invalid_manifold", "manifold_status": {"main_pcb": "NotManifold"},
                                         "board_ids": ["main_pcb"]}),
         ])
+
+
+class PlayAssemblySweepBoundaryTests(unittest.TestCase):
+    CASE = ((0, 0, 0), (40, 16, 8))
+
+    def test_k4_datum_single_body_missing_and_invalid_parts(self) -> None:
+        self.assertEqual(list(ps.check_k4(_stub_boxes({}), _ctx())), [])
+        self.assertEqual(list(ps.check_k4(_stub_boxes({"case": self.CASE}), _ctx())), [])
+        stubs = {"case": self.CASE, "led": ((10, 5, 2), (30, 11, 3.6)), "cracked": ((12, 6, 3.6), (14, 8, 4))}
+        assembly = _stub_boxes(stubs, invalid=("cracked",))
+        findings = list(ps.check_k4(assembly, _ctx(parts={"led": {"alignment_critical": True},
+                                                          "ghost": {"free_dirs": ["+z"]}})))
+        self.assertTrue(all(f.severity == "unverified" for f in findings))
+        self.assertEqual(_unverified_rows(findings), [
+            ("K4", "invalid_manifold", {"reason": "invalid_manifold", "manifold_status": {"cracked": "NotManifold"},
+                                        "target_parts": ["cracked", "led"]}),
+            ("K4", "referenced_part_not_loaded", {"reason": "referenced_part_not_loaded", "missing_parts": ["ghost"],
+                                                  "referenced_by": ["parts.ghost"]}),
+        ])
+        self.assertEqual(cr.assemble_checks_report("v01", findings, ["K4"])["summary"]["pass"], 0)
+        bodies = [assembly.part_map[k] for k in ("case", "led")]
+        for doc, expected in (
+            ({}, "case"),
+            ({"assembly_sequence": [{"step": 1, "part": "led", "insert_dir": [0, 0, 0]}]}, "led"),
+            ({"assembly_sequence": [{"step": 1, "part": "ghost", "insert_dir": [0, 0, 0]}]}, "case"),
+            ({"assembly_sequence": [{"step": 1, "part": "led", "insert_dir": [0, 0, -1]}]}, "case"),
+        ):
+            with self.subTest(datum=expected, doc=doc):
+                self.assertEqual(ps._datum(_ctx(**doc), bodies), expected)
+        self.assertEqual(ps._datum(dataclasses.replace(_ctx(), datum_root="led"), bodies), "led")
+        fastened = _ctx(fasteners=[
+            _fastener(id="f1", fastener_part="s1", target_part="case", through_parts=["led"]),
+            _fastener(id="f2", fastener_part="knob", target_part="lid"),
+        ])
+        self.assertEqual(ps._fastened(fastened), {"case", "led"})
+
+    def test_k5_sequence_cover_missing_and_invalid_parts(self) -> None:
+        far = {"case": self.CASE, "led": ((100, 0, 0), (120, 10, 2)), "lid": ((-100, 0, 0), (-60, 16, 2)),
+               "screw": ((10, 10, 8), (12, 12, 10))}
+        assembly = _stub_boxes(far)
+        self.assertEqual(list(ps.check_k5(_stub_boxes({"case": self.CASE}), _ctx())), [])
+        pair = _stub_boxes({"case": self.CASE, "led": far["led"]})
+        self.assertEqual(_kinds(ps.check_k5(pair, _ctx(requires_service_cover=False))), [("K5", "blocker", "sequence_missing")])
+        screw = _fastener(id="f1", fastener_part="screw", target_part="case", through_parts=["lid"])
+        missing_seq = list(ps.check_k5(assembly, _ctx(fasteners=[screw], requires_service_cover=False)))
+        self.assertEqual(_kinds(missing_seq), [("K5", "blocker", "sequence_missing")])
+        self.assertEqual(missing_seq[0].parts, ("case", "led", "lid"))
+        self.assertEqual(missing_seq[0].measured["assembly_sequence_declared"], False)
+        self.assertEqual(cr.assemble_checks_report("v01", missing_seq, ["K5"])["summary"]["pass"], 0)
+        down = [0, 0, -1]
+        disorder = [
+            {"step": 1, "part": "case", "insert_dir": [0, 0, 0]},
+            {"step": 3, "part": "led", "insert_dir": down},
+            {"step": 2, "part": "led", "insert_dir": down},
+        ]
+        rows = list(ps.check_k5(assembly, _ctx(assembly_sequence=disorder, fasteners=[screw], requires_service_cover=False)))
+        self.assertEqual(_kinds(rows), [("K5", "blocker", "sequence_order")])
+        self.assertEqual(rows[0].parts, ("led", "lid"))
+        self.assertEqual({k: rows[0].measured[k] for k in ("parts_not_in_sequence", "duplicate_parts", "non_ascending_steps")},
+                         {"parts_not_in_sequence": ["lid"], "duplicate_parts": ["led"], "non_ascending_steps": [2]})
+        complete = [
+            {"step": 1, "part": "case", "insert_dir": [0, 0, 0], "fastener_ids": ["f1", "f9", "f2"]},
+            {"step": 2, "part": "led", "insert_dir": down},
+            {"step": 3, "part": "lid", "insert_dir": down},
+            {"step": 4, "part": "ghost", "insert_dir": down},
+        ]
+        ghost_screw = _fastener(id="f2", fastener_part="ghost_screw", target_part="case")
+        findings = list(ps.check_k5(assembly, _ctx(assembly_sequence=complete, fasteners=[screw, ghost_screw],
+                                                   requires_service_cover=False)))
+        self.assertTrue(all(f.severity == "unverified" for f in findings))
+        self.assertEqual(_unverified_rows(findings), [
+            ("K5", "fastener_ids_not_declared", {"reason": "fastener_ids_not_declared", "fastener_ids": ["f9"]}),
+            ("K5", "referenced_part_not_loaded", {"reason": "referenced_part_not_loaded",
+                                                  "missing_parts": ["ghost", "ghost_screw"],
+                                                  "sequence_parts": ["case", "ghost"]}),
+        ])
+        self.assertEqual(cr.assemble_checks_report("v01", findings, ["K5"])["summary"]["pass"], 0)
+        clean = [dict(complete[0], fastener_ids=["f1"]), *complete[1:3]]
+        no_cover = list(ps.check_k5(assembly, _ctx(assembly_sequence=clean, fasteners=[screw],
+                                                   requires_service_cover=True)))
+        self.assertEqual(_kinds(no_cover), [("K5", "blocker", "service_cover_missing")])
+        base_cover = [dict(clean[0], service_cover=True), *clean[1:]]
+        self.assertEqual(_unverified_rows(ps.check_k5(assembly, _ctx(assembly_sequence=base_cover, fasteners=[screw],
+                                                                      requires_service_cover=True))), [
+            ("K5", "service_cover_without_insert_dir", {"reason": "service_cover_without_insert_dir", "step": 1}),
+        ])
+        overhead = _stub_boxes({**far, "cracked": ((105, 2, 20), (110, 6, 22))}, invalid=("cracked",))
+        blocked = [clean[0], {"step": 2, "part": "cracked", "insert_dir": [1, 0, 0]},
+                   {"step": 3, "part": "led", "insert_dir": down}, {"step": 4, "part": "lid", "insert_dir": [0, 1, 0]}]
+        self.assertEqual(_unverified_rows(ps.check_k5(overhead, _ctx(assembly_sequence=blocked, fasteners=[screw],
+                                                                      requires_service_cover=False))), [
+            ("K5", "invalid_manifold", {"reason": "invalid_manifold", "manifold_status": {"cracked": "NotManifold"},
+                                        "sequence_parts": ["cracked", "led"]}),
+        ])
+
+    def test_k10_sweep_undeclared_undefined_missing_and_invalid_joints(self) -> None:
+        empty = _stub_boxes({})
+        self.assertEqual(_unverified_rows(ps.check_k10_sweep(empty, _ctx())), [
+            ("K10-sweep", "joints_not_declared", {"reason": "joints_not_declared"}),
+        ])
+        self.assertEqual(list(ps.check_k10_sweep(empty, _ctx(joints=[]))), [])
+        hinge = {"id": "hinge", "parent": "frame", "child": "flap", "kind": "revolute", "origin_mm": [0, 0, 0],
+                 "axis": [1, 0, 0], "range_deg": [0, 90]}
+        slide = {"id": "slide", "parent": "rail", "child": "carriage", "kind": "linear", "origin_mm": [0, 0, 0],
+                 "axis": [1, 0, 0], "range_mm": [0, 10]}
+        spin = {"id": "spin", "parent": "frame", "child": "drum", "kind": "cylindrical", "axis": [0, 0, 1],
+                "range_deg": [0, 360]}
+        undefined = [{k: v for k, v in hinge.items() if k != "range_deg"},
+                     {k: v for k, v in slide.items() if k != "range_mm"}, spin,
+                     {**spin, "id": "loose", "origin_mm": [0, 0, 0], "range_deg": None}]
+        rows = _unverified_rows(ps.check_k10_sweep(empty, _ctx(joints=undefined)))
+        self.assertEqual(rows, [("K10-sweep", "joint_motion_undefined", {
+            "reason": "joint_motion_undefined", "joint_ids": ["hinge", "loose", "slide", "spin"],
+            "missing_fields": {"hinge": ["range_deg"], "loose": ["range_deg or range_mm"], "slide": ["range_mm"],
+                               "spin": ["origin_mm"]},
+        })])
+        stubs = {"carriage": ((0, 0, 0), (10, 10, 10)), "rail": ((100, 100, 100), (110, 110, 110)),
+                 "near_cracked": ((24, 0, 0), (30, 10, 10)), "far_cracked": ((60, 0, 0), (70, 10, 10)),
+                 "bad_flap": ((0, 50, 0), (5, 55, 5))}
+        assembly = _stub_boxes(stubs, invalid=("near_cracked", "far_cracked", "bad_flap"))
+        joints = [slide, {**hinge, "parent": "rail", "child": "bad_flap"}, {**hinge, "id": "lost", "child": "ghost_flap"},
+                  {"id": "drive", "parent": "near_cracked", "child": "carriage", "kind": "driven_rigid"}]
+        findings = list(ps.check_k10_sweep(assembly, _ctx(joints=joints)))
+        self.assertTrue(all(f.severity == "unverified" for f in findings))
+        self.assertEqual(_unverified_rows(findings), [
+            ("K10-sweep", "invalid_manifold", {"reason": "invalid_manifold",
+                                               "manifold_status": {"bad_flap": "NotManifold"},
+                                               "joint_ids": ["hinge"]}),
+            ("K10-sweep", "referenced_part_not_loaded", {"reason": "referenced_part_not_loaded",
+                                                         "missing_parts": ["frame", "ghost_flap"],
+                                                         "joint_ids": ["lost"]}),
+        ])
+        flap_stubs = _stub_boxes({"frame": ((0, 0, 0), (40, 40, 2)), "flap": ((0, 0, 3), (10, 10, 4))})
+        nothing_moves = [{**hinge, "id": "empty", "moving_parts": []}, {**hinge, "id": "ghostly", "child": "dummy"}]
+        rows = _unverified_rows(ps.check_k10_sweep(flap_stubs, _ctx(joints=nothing_moves,
+                                                                     parts={"dummy": {"is_reference": True}})))
+        self.assertEqual(rows, [("K10-sweep", "joint_motion_undefined", {
+            "reason": "joint_motion_undefined", "joint_ids": ["empty", "ghostly"],
+            "missing_fields": {"empty": ["moving_parts"], "ghostly": ["moving_parts"]},
+        })])
+        without_drive = list(ps.check_k10_sweep(assembly, _ctx(joints=joints[:3])))
+        self.assertEqual(_unverified_rows(without_drive)[0][2]["manifold_status"],
+                         {"bad_flap": "NotManifold", "near_cracked": "NotManifold"})
+        self.assertEqual(_unverified_rows(without_drive)[0][2]["joint_ids"], ["hinge", "slide"])
+        self.assertEqual(cr.assemble_checks_report("v01", without_drive, ["K10-sweep"])["summary"]["pass"], 0)
 
 
 def _labelled(name: str, shape: Any) -> Any:
@@ -1056,12 +1207,396 @@ class KeepoutPcbCadTests(_StepFixture):
                                                                                    "tht_lead_mm": 0.0}}))), [])
 
 
-CAD_TEST_CLASSES = (KinematicCadTests, KeepoutPcbCadTests)
+def _cavity_case(*ribs: Any) -> Any:
+    case = _slab(-20, 20, -8, 8, 0, 8) - _slab(-16, 16, -5, 5, 2, 3.8)
+    for rib in ribs:
+        case = case + rib
+    return case
+
+
+def _box_panels(lid_holes: bool = True) -> List[Tuple[str, Any]]:
+    lid = _slab(0, 60, 0, 40, 30, 33)
+    if lid_holes:
+        lid = lid - Pos(1.5, 20, 0) * _column(1.7, 30, 33) - Pos(58.5, 20, 0) * _column(1.7, 30, 33)
+    return [
+        ("base", _slab(0, 60, 0, 40, 0, 3)),
+        ("front", _slab(0, 60, 0, 3, 3, 30)),
+        ("back", _slab(0, 60, 37, 40, 3, 30)),
+        ("left", _slab(0, 3, 3, 37, 3, 30)),
+        ("right", _slab(57, 60, 3, 37, 3, 30)),
+        ("lid", lid),
+        ("screw_l", Pos(1.5, 20, 0) * (_column(1.5, 20, 33) + _column(2.75, 33, 35))),
+        ("screw_r", Pos(58.5, 20, 0) * (_column(1.5, 20, 33) + _column(2.75, 33, 35))),
+    ]
+
+
+def _box_sequence(**lid: Any) -> List[Dict[str, Any]]:
+    seq: List[Dict[str, Any]] = [{"step": 1, "part": "base", "insert_dir": [0, 0, 0]}]
+    seq += [{"step": i + 2, "part": p, "insert_dir": [0, 0, -1]} for i, p in enumerate(("front", "back", "left", "right"))]
+    seq.append({"step": 6, "part": "lid", "insert_dir": [0, 0, -1], **lid})
+    return seq
+
+
+def _bayonet_ring(passage_r: float, twist: float = 60.0) -> Any:
+    ring = _column(14.0, 0.0, 10.0) - _column(10.0, 0.0, 10.0)
+    ring = ring - _sector(12.0, twist, 15.0, 4.0, 10.0)
+    ring = ring - _sector(12.0, 0.0, 15.0, 4.0, 6.0)
+    return ring - _sector(passage_r, min(0.0, twist), 75.0, 4.0, 6.0)
+
+
+def _bayonet_cap(lug_r: float) -> Any:
+    lug = _sector(lug_r, 0.0, 15.0, 4.2, 5.8) - _column(9.5, 4.2, 5.8)
+    return _column(9.8, 1.0, 13.0) + lug + _column(9.6, 4.2, 5.8)
+
+
+@CAD.case
+class PlayAssemblySweepCadTests(_StepFixture):
+    LED = ("led_pcb", _slab(-10, 10, -5, 5, 2, 3.6)) if HAS_CAD else None
+    BISECTION = 0.25 / 2 ** 7
+
+    def test_play_assembly_sweep_constants_match_core(self) -> None:
+        self.assertEqual(ps.THREAD_VOLUME_FACTOR, cc.THREAD_VOLUME_FACTOR)
+        self.assertEqual(ps.V_STATIC_MIN_MM3, cc.V_STATIC_MIN_MM3)
+        self.assertEqual(ps.V_SWEEP_MIN_MM3, cc.V_SWEEP_MIN_MM3)
+
+    def _one(self, findings: Sequence[CheckFinding], check_id: str, severity: str) -> CheckFinding:
+        self.assertEqual([(f.id, f.severity) for f in findings], [(check_id, severity)], [dict(f.measured) for f in findings])
+        return findings[0]
+
+    def test_tc16_k4_two_stage_play_search_thin_rib_free_dirs_and_initial_overlap(self) -> None:
+        knob = ("knob_screw", Pos(5, 0, 0) * _column(1.0, 2.0, 3.6))
+        assembly = self._assembly([("case", _cavity_case()), self.LED, knob])
+        follower = _fastener(id="k1", fastener_part="knob_screw", target_part="led_pcb", nominal_d_mm=2.0,
+                             engagement_mm=1.6)
+        critical = {"led_pcb": {"alignment_critical": True}}
+        finding = self._one(list(ps.check_k4(assembly, _ctx(parts=critical, fasteners=[follower]))), "K4", "blocker")
+        m = finding.measured
+        self.assertEqual(finding.parts, ("led_pcb",))
+        self.assertEqual((m["play_mm"]["+x"], m["play_mm"]["-x"], m["delta_x_mm"], m["max_axis"]), (6.0, 6.0, 12.0, "x"))
+        self.assertEqual((m["delta_max_mm"], m["delta_y_mm"], m["play_mm"]["-z"]), (12.0, 0.0, 0.0))
+        self.assertTrue(0.2 - self.BISECTION <= m["play_mm"]["+z"] <= 0.2, m["play_mm"])
+        self.assertEqual((m["alignment_critical"], m["initial_interference_dirs"], m["barrier_parts"]),
+                         (True, [], ["case"]))
+        self.assertTrue(all(math.isclose(a, b, abs_tol=1e-3) for a, b in zip(finding.location_mm, (0.0, 0.0, 2.8))))
+        self.assertEqual(cr.assemble_checks_report("v01", [finding], ["K4"])["summary"]["pass"], 0)
+        loose = self._one(list(ps.check_k4(assembly, _ctx(fasteners=[follower]))), "K4", "advisory")
+        self.assertEqual(loose.measured["delta_x_mm"], 12.0)
+        through = _fastener(id="f1", fastener_part="knob_screw", target_part="case", through_parts=["led_pcb"],
+                            nominal_d_mm=2.0, engagement_mm=1.6)
+        self.assertEqual(list(ps.check_k4(assembly, _ctx(parts=critical, fasteners=[through]))), [])
+
+        ribs = (_slab(-2.9, -2.4, -5, 5, 2, 3.8), _slab(2.4, 2.9, -5, 5, 2, 3.8))
+        ribbed = self._assembly([("case", _cavity_case(*ribs)), ("card_pcb", _slab(-0.4, 0.4, -5, 5, 2, 3.8))],
+                                name="ribbed")
+        rib = self._one(list(ps.check_k4(ribbed, _ctx())), "K4", "advisory").measured
+        self.assertEqual((rib["play_mm"]["-x"], rib["play_mm"]["+x"], rib["delta_x_mm"]), (2.0, 2.0, 4.0))
+        self.assertEqual((rib["delta_y_mm"], rib["delta_z_mm"]), (0.0, 0.0))
+        with mock.patch.object(ps, "K4_SCAN_STEP_MM", 2.0):
+            coarse = self._one(list(ps.check_k4(ribbed, _ctx())), "K4", "advisory").measured
+        self.assertGreater(coarse["play_mm"]["-x"], 15.0)
+
+        tray = _slab(-20, 20, -8, 8, 0, 8) - _slab(-10, 10, -5, 5, 2, 8)
+        trayed = self._assembly([("tray", tray), ("battery", _slab(-9.6, 9.6, -4.7, 4.7, 2, 6))], name="tray")
+        self.assertEqual(list(ps.check_k4(trayed, _ctx(parts={"battery": {"free_dirs": ["+z"]}}))), [])
+        open_top = self._one(list(ps.check_k4(trayed, _ctx())), "K4", "advisory").measured
+        self.assertEqual((open_top["saturated_dirs"], open_top["delta_z_mm"], open_top["max_axis"]), (["+z"], 20.0, "z"))
+        self.assertIs(open_top["saturated_at_20mm"], True)
+        self.assertIs(m["saturated_at_20mm"], False)
+        for gap, expected in ((0.5, []), (0.55, [("K4", "advisory")])):
+            with self.subTest(gap_each_side=gap):
+                exact = self._assembly([("tray", tray), ("battery", _slab(-10 + gap, 10 - gap, -4.7, 4.7, 2, 6))],
+                                       name=f"tray_{gap}")
+                found = list(ps.check_k4(exact, _ctx(parts={"battery": {"free_dirs": ["+z"]}})))
+                self.assertEqual([(f.id, f.severity) for f in found], expected, [dict(f.measured) for f in found])
+                if not found:
+                    battery, walls = exact.part_map["battery"], [exact.part_map["tray"]]
+                    self.assertEqual(ps._k4_play(battery, walls, ("+z",)).play_mm["+x"], 0.5)
+        self.assertTrue(0.8 - 2 * self.BISECTION <= open_top["delta_x_mm"] <= 0.8, open_top)
+        self.assertTrue(0.6 - 2 * self.BISECTION <= open_top["delta_y_mm"] <= 0.6, open_top)
+
+        pipe = ("light_pipe", _slab(-1, 1, -1, 1, 3.0, 3.8))
+        overlapped = self._assembly([("case", _cavity_case()), self.LED, pipe], name="overlap")
+        self.assertEqual(list(ps.check_k4(overlapped, _ctx(parts=critical))), [])
+        led, barriers = overlapped.part_map["led_pcb"], [overlapped.part_map[k] for k in ("case", "light_pipe")]
+        names = tuple(name for name, _ in ps.SEARCH_DIRECTIONS)
+        stuck = ps._k4_play(led, barriers, ())
+        self.assertEqual((stuck.initial_interference_dirs, dict(stuck.play_mm)), (names, {n: 0.0 for n in names}))
+        self.assertEqual(ps._k4_play(led, barriers, ("+z",)).initial_interference_dirs,
+                         tuple(n for n in names if n != "+z"))
+        allowed = [{"parts": ["led_pcb", "light_pipe"], "reason": "light pipe pressed onto the LED"}]
+        findings = sorted(ps.check_k4(overlapped, _ctx(parts=critical, overlap_ok=allowed)), key=lambda f: f.parts)
+        self.assertEqual([(f.id, f.severity, f.parts) for f in findings],
+                         [("K4", "blocker", ("led_pcb",)), ("K4", "advisory", ("light_pipe",))])
+        self.assertEqual((findings[0].measured["delta_x_mm"], findings[0].measured["initial_interference_dirs"],
+                          findings[0].measured["barrier_parts"]), (12.0, [], ["case"]))
+
+    def test_tc17_k5_missing_sequence_and_service_cover(self) -> None:
+        assembly = self._assembly(_box_panels())
+        screws = [
+            _fastener(id="s_l", fastener_part="screw_l", target_part="left", through_parts=["lid"], engagement_mm=10.0),
+            _fastener(id="s_r", fastener_part="screw_r", target_part="right", through_parts=["lid"], engagement_mm=10.0),
+        ]
+        panels = ["back", "base", "front", "left", "lid", "right"]
+        empty = list(ps.check_k5(assembly, _ctx(assembly_sequence=[], fasteners=screws, requires_service_cover=False)))
+        self.assertEqual(_kinds(empty), [("K5", "blocker", "sequence_missing")])
+        self.assertEqual((list(empty[0].parts), empty[0].measured["assembly_sequence_declared"]), (panels, True))
+        self.assertEqual(cr.assemble_checks_report("v01", empty, ["K5"])["summary"]["pass"], 0)
+        short = list(ps.check_k5(assembly, _ctx(assembly_sequence=_box_sequence()[:5], fasteners=screws,
+                                               requires_service_cover=False)))
+        self.assertEqual(_kinds(short), [("K5", "blocker", "sequence_order")])
+        self.assertEqual(short[0].measured["parts_not_in_sequence"], ["lid"])
+
+        two_parts = {"base": {}, "lid": {}}
+        auto = _ctx(assembly_sequence=_box_sequence(fastener_ids=["s_l", "s_r"]), fasteners=screws, parts=two_parts)
+        self.assertTrue(auto.requires_service_cover)
+        self.assertEqual(_kinds(ps.check_k5(assembly, auto)), [("K5", "blocker", "service_cover_missing")])
+        one_part = _ctx(assembly_sequence=_box_sequence(), fasteners=screws, parts={"lid": {}})
+        self.assertFalse(one_part.requires_service_cover)
+        self.assertEqual(list(ps.check_k5(assembly, one_part)), [])
+
+        covered = _box_sequence(service_cover=True, fastener_ids=["s_l", "s_r"])
+        for doc in ({"parts": two_parts}, {"requires_service_cover": True}):
+            with self.subTest(doc=doc):
+                self.assertEqual(list(ps.check_k5(assembly, _ctx(assembly_sequence=covered, fasteners=screws, **doc))), [])
+        unlinked = [{**f, "through_parts": []} for f in screws]
+        own_steps = _box_sequence(service_cover=True) + [
+            {"step": 7, "part": "screw_l", "insert_dir": [0, 0, -1]},
+            {"step": 8, "part": "screw_r", "insert_dir": [0, 0, -1]},
+        ]
+        stuck = list(ps.check_k5(assembly, _ctx(assembly_sequence=own_steps, fasteners=unlinked,
+                                               requires_service_cover=True)))
+        self.assertEqual(_kinds(stuck), [("K5", "blocker", "service_removal")] * 2)
+        self.assertEqual(sorted(f.parts for f in stuck), [("lid", "screw_l"), ("lid", "screw_r")])
+        self.assertEqual(list(ps.check_k5(assembly, _ctx(assembly_sequence=_box_sequence(), fasteners=screws,
+                                                        requires_service_cover=False))), [])
+        plated = self._assembly(_box_panels() + [("name_plate", _slab(6, 20, 14, 26, 33, 35))], name="plated")
+        slide_in = _box_sequence(fastener_ids=["s_l", "s_r"]) + [{"step": 7, "part": "name_plate", "insert_dir": [1, 0, 0]}]
+        late = list(ps.check_k5(plated, _ctx(assembly_sequence=slide_in, fasteners=screws, requires_service_cover=False)))
+        self.assertEqual(_kinds(late), [("K5", "blocker", "insertion_path")])
+        self.assertEqual(late[0].parts, ("name_plate", "screw_l"))
+
+    def test_tc18_k5_insertion_path_bayonet_twist_and_long_insertion(self) -> None:
+        posts = _slab(-20, -18, -20, 20, 2, 12) + _slab(18, 20, -20, 20, 2, 12)
+        assembly = self._assembly([("base", _slab(-20, 20, -20, 20, 0, 2) + posts),
+                                   ("bridge", _slab(-20, 20, -5, 5, 12, 14)), ("pcb", _slab(-10, 10, -10, 10, 2, 3.6))])
+
+        def run(order: Sequence[str], pcb_dir: Sequence[int] = (0, 0, -1), **doc: Any) -> List[CheckFinding]:
+            seq = [{"step": 1, "part": order[0], "insert_dir": [0, 0, 0]}]
+            seq += [{"step": i + 2, "part": p, "insert_dir": list(pcb_dir) if p == "pcb" else [0, 0, -1]}
+                    for i, p in enumerate(order[1:])]
+            return list(ps.check_k5(assembly, _ctx(assembly_sequence=seq, requires_service_cover=False, **doc)))
+
+        blocked = self._one(run(["base", "bridge", "pcb"]), "K5", "blocker")
+        m = blocked.measured
+        self.assertEqual((blocked.parts, m["check"], m["step"], m["colliding_part"], m["insert_dir"]),
+                         (("bridge", "pcb"), "insertion_path", 3, "bridge", [0.0, 0.0, -1.0]))
+        self.assertGreater(m["intersection_volume_mm3"], ps.V_SWEEP_MIN_MM3)
+        self.assertTrue(8.4 <= m["travel_mm"] <= 12.4 + 1.0, m)
+        self.assertTrue(12.0 <= blocked.location_mm[2] <= 14.0 and abs(blocked.location_mm[1]) < 1e-3, blocked.location_mm)
+        self.assertEqual(cr.assemble_checks_report("v01", [blocked], ["K5"])["summary"]["pass"], 0)
+        self.assertEqual(run(["base", "pcb", "bridge"]), [])
+        allowed = {"parts": ["bridge", "pcb"], "reason": "flex board bends under the bridge"}
+        self.assertEqual(run(["base", "bridge", "pcb"], overlap_ok=[allowed]), [])
+        self.assertEqual(run(["base", "bridge", "pcb"], overlap_ok=[{**allowed, "max_volume_mm3": 1000.0}]), [])
+        capped = self._one(run(["base", "bridge", "pcb"], overlap_ok=[{**allowed, "max_volume_mm3": 1.0}]), "K5", "blocker")
+        self.assertEqual(capped.measured["overlap_ok_max_volume_mm3"], 1.0)
+        listed = [{"step": 1, "part": "base", "insert_dir": [0, 0, 0]}, {"step": 3, "part": "pcb", "insert_dir": [0, 0, -1]},
+                  {"step": 2, "part": "bridge", "insert_dir": [0, 0, -1]}]
+        by_step = list(ps.check_k5(assembly, _ctx(assembly_sequence=listed, requires_service_cover=False)))
+        self.assertEqual(_kinds(by_step), [("K5", "blocker", "insertion_path"), ("K5", "blocker", "sequence_order")])
+        self.assertEqual([(f.parts, f.measured["step"]) for f in by_step if "step" in f.measured], [(("bridge", "pcb"), 3)])
+        upward = self._one(run(["base", "pcb", "bridge"], (0, 0, 1)), "K5", "blocker")
+        self.assertEqual((upward.parts, upward.measured["colliding_part"]), (("base", "pcb"), "base"))
+
+        place = Pos(30, 20, 0)
+        twist = {"step": 2, "part": "cap", "insert_dir": [0, 0, -1], "twist_deg": 60, "twist_axis": [0, 0, 1],
+                 "twist_origin_mm": [30, 20, 0]}
+        for lug, origin, expected, turn in ((11.65, [30, 20, 0], "turning", 60), (11.3, [30, 20, 0], None, 60),
+                                            (11.3, [0, 0, 0], "wrong_origin", 60), (11.65, [30, 20, 0], "turning", -60),
+                                            (11.3, [30, 20, 0], None, -60)):
+            with self.subTest(lug_r=lug, origin=origin, twist_deg=turn):
+                bayonet = self._assembly([("ring", place * _bayonet_ring(11.5, turn)), ("cap", place * _bayonet_cap(lug))],
+                                         name=f"bayonet_{lug}_{origin[0]}_{turn}")
+                seq = [{"step": 1, "part": "ring", "insert_dir": [0, 0, 0]},
+                       {**twist, "twist_origin_mm": origin, "twist_deg": turn}]
+                findings = list(ps.check_k5(bayonet, _ctx(assembly_sequence=seq, requires_service_cover=False)))
+                if expected is None:
+                    self.assertEqual(findings, [])
+                    continue
+                hit = self._one(findings, "K5", "blocker").measured
+                self.assertEqual((hit["colliding_part"], hit["check"]), ("ring", "insertion_path"))
+                self.assertGreater(hit["intersection_volume_mm3"], ps.V_SWEEP_MIN_MM3)
+                if expected == "turning":
+                    self.assertEqual(hit["travel_mm"], 0.0)
+                    self.assertTrue(0.0 < hit["twist_angle_deg"] / turn < 1.0, hit)
+                    cover = [seq[0], {**seq[1], "service_cover": True}]
+                    once = list(ps.check_k5(bayonet, _ctx(assembly_sequence=cover, requires_service_cover=True)))
+                    self.assertEqual(_kinds(once), [("K5", "blocker", "insertion_path")])
+        cap = self._assembly([("cap", place * _bayonet_cap(11.3))], name="cap_only").part_map["cap"]
+        default_pivot = am.AssemblyStep(step=2, part="cap", insert_dir=(0.0, 0.0, -1.0), twist_deg=60.0,
+                                        twist_axis=None, twist_origin_mm=None, fastener_ids=(), service_cover=False)
+        center = ps._center(kp._part_box(cap))
+        for pose in ps._k5_poses(cap, default_pivot, 30.0):
+            if pose.travel_mm == 0.0:
+                moved = [sum(pose.matrix[r][c] * (center[c] if c < 3 else 1.0) for c in range(4)) for r in range(3)]
+                self.assertTrue(all(math.isclose(a, b, abs_tol=1e-9) for a, b in zip(moved, center)), (pose, moved))
+
+        tube = self._assembly([("tube", _column(5.0, 0.0, 80.0) - _column(3.2, 2.0, 80.0)),
+                               ("rod", _column(3.0, 2.0, 80.0))], name="tube")
+        seq = [{"step": 1, "part": "tube", "insert_dir": [0, 0, 0]}, {"step": 2, "part": "rod", "insert_dir": [0, 0, -1]}]
+        self.assertEqual(list(ps.check_k5(tube, _ctx(assembly_sequence=seq, requires_service_cover=False))), [])
+        lo, hi = ps._union_box([kp._part_box(p) for p in tube.parts])
+        span = math.dist(lo, hi) + ps.K5_SPAN_MARGIN_MM
+        self.assertGreater(span, 64.0)
+        step = am.AssemblyStep(step=2, part="rod", insert_dir=(0.0, 0.0, -1.0), twist_deg=0.0, twist_axis=None,
+                               twist_origin_mm=None, fastener_ids=(), service_cover=False)
+        travel = [p.travel_mm for p in ps._k5_poses(tube.part_map["rod"], step, span)]
+        self.assertEqual(travel[-1], ps.K5_FINAL_RETREAT_MM)
+        self.assertAlmostEqual(travel[0], span, places=9)
+        self.assertGreaterEqual(len(travel) - 1, math.ceil(span))
+        self.assertLessEqual(max(a - b for a, b in zip(travel, travel[1:])), ps.K5_PATH_STEP_MAX_MM + 1e-9)
+        lip = _slab(-20, 20, -20, 20, -5, 0.5) - _slab(-10, 10, -10, 10, 0, 0.3) - _slab(-8, 10, -10, 10, 0.3, 0.5)
+        snapped = self._assembly([("base", lip), ("tile", _slab(-10, 10, -10, 10, 0, 0.3))], name="lip")
+        seq = [{"step": 1, "part": "base", "insert_dir": [0, 0, 0]}, {"step": 2, "part": "tile", "insert_dir": [0, 0, -1]}]
+        last = self._one(list(ps.check_k5(snapped, _ctx(assembly_sequence=seq, requires_service_cover=False))),
+                         "K5", "blocker").measured
+        self.assertEqual((last["colliding_part"], last["travel_mm"]), ("base", ps.K5_FINAL_RETREAT_MM))
+        self.assertGreater(last["intersection_volume_mm3"], ps.V_SWEEP_MIN_MM3)
+
+    def _rotor_joint(self, **overrides: Any) -> Dict[str, Any]:
+        joint: Dict[str, Any] = {"id": "drum", "parent": "holder", "child": "rotor", "kind": "revolute",
+                                 "origin_mm": [0, 0, 0], "axis": [0, 0, 1], "range_deg": [0, 360],
+                                 "moving_parts": ["rotor", "tie_bolt"]}
+        joint.update(overrides)
+        return joint
+
+    @staticmethod
+    def _slide_scene(stop_x: float) -> List[Tuple[str, Any]]:
+        return [("rail", _slab(-5, 45, -10, 10, -5, 0)), ("carriage", _slab(0, 10, -5, 5, 0, 5)),
+                ("stop", _slab(stop_x, stop_x + 3, -10, 10, 0, 10))]
+
+    def test_tc19_k10_sweep_tie_bolt_contact_pairs_driven_rigid_and_undefined_range(self) -> None:
+        holder = _slab(-20, 20, -20, 20, -5, -0.5) + _slab(-2, 2, 11, 15, -0.5, 8)
+        head = Pos(13, 0, 0) * _column(2.75, 3.0, 5.0)
+        assembly = self._assembly([("holder", holder), ("rotor", _column(10.0, 0.0, 3.0)), ("tie_bolt", head)])
+        for name, joint, contact in (
+            ("moving part", self._rotor_joint(), False),
+            ("excluded_contact_pairs", self._rotor_joint(excluded_contact_pairs=[["tie_bolt", "holder"]]), True),
+        ):
+            with self.subTest(case=name):
+                hit = self._one(list(ps.check_k10_sweep(assembly, _ctx(joints=[joint]))), "K10-sweep", "blocker")
+                m = hit.measured
+                self.assertEqual((hit.parts, m["moving_part"], m["contact_pair"]), (("holder", "tie_bolt"), "tie_bolt",
+                                                                                     contact))
+                self.assertGreater(m["max_intersection_volume_mm3"], ps.V_SWEEP_MIN_MM3)
+                self.assertTrue(70.0 < m["critical_angle_deg"] < 110.0, m)
+                self.assertTrue(math.isclose(m["angle_step_deg"], math.degrees(1.0 / 15.75), abs_tol=1e-3), m)
+                self.assertEqual(m["sample_count"], math.ceil(360.0 / math.degrees(1.0 / 15.75)) + 1)
+                self.assertIsNone(m["critical_position_mm"])
+                self.assertEqual(cr.assemble_checks_report("v01", [hit], ["K10-sweep"])["summary"]["pass"], 0)
+        allowed = {"parts": ["tie_bolt", "holder"], "reason": "rubbing seal"}
+        self.assertEqual(list(ps.check_k10_sweep(assembly, _ctx(joints=[self._rotor_joint()], overlap_ok=[allowed]))), [])
+        capped = self._one(list(ps.check_k10_sweep(assembly, _ctx(joints=[self._rotor_joint()],
+                                                                  overlap_ok=[{**allowed, "max_volume_mm3": 1.0}]))),
+                           "K10-sweep", "blocker")
+        self.assertEqual(capped.measured["overlap_ok_max_volume_mm3"], 1.0)
+        merged = self._assembly([("holder", holder), ("rotor", _column(10.0, 0.0, 3.0) + _slab(9, 13, -1, 1, 0, 3) + head)],
+                                name="merged")
+        self.assertEqual(sorted(merged.part_map), ["holder", "rotor"])
+        direct = self._one(list(ps.check_k10_sweep(merged, _ctx(joints=[self._rotor_joint(moving_parts=["rotor"])]))),
+                           "K10-sweep", "blocker")
+        self.assertEqual((direct.parts, direct.measured["contact_pair"]), (("holder", "rotor"), True))
+
+        bearing = _column(11.0, 0.0, 7.0) - _column(4.0, 0.0, 7.0)
+        shaft = _column(3.9, -5.0, 15.0) + _column(6.0, 7.0, 9.0)
+        frame = _slab(-30, 30, -30, 30, -40, -38)
+        seated = self._assembly([("bearing", bearing), ("shaft", shaft), ("frame", frame)], name="seated")
+        spin = {"id": "spin", "parent": "bearing", "child": "shaft", "kind": "revolute", "origin_mm": [0, 0, 0],
+                "axis": [0, 0, 1], "range_deg": [0, 360]}
+        self.assertEqual(list(ps.check_k10_sweep(seated, _ctx(joints=[spin]))), [])
+        framed = {**spin, "parent": "frame"}
+        near = self._one(list(ps.check_k10_sweep(seated, _ctx(joints=[framed]))), "K10-sweep", "advisory").measured
+        self.assertEqual((near["stationary_part"], near["limit_source"]), ("bearing", "fab_overrides.sweep_clearance_min_mm"))
+        self.assertLess(near["min_clearance_mm"], 0.2)
+        self.assertEqual(list(ps.check_k10_sweep(seated, _ctx(joints=[{**framed, "excluded_contact_pairs": [
+            ["shaft", "bearing"]]}]))), [])
+
+        drive = self._assembly(_drive_pair("double_d", "double_d") + [("frame", frame)], name="drive")
+        rotate = {"id": "spin", "parent": "frame", "child": "hub", "kind": "revolute", "origin_mm": [0, 0, 0],
+                  "axis": [0, 0, 1], "range_deg": [0, 180]}
+        free = self._one(list(ps.check_k10_sweep(drive, _ctx(joints=[rotate]))), "K10-sweep", "blocker")
+        self.assertEqual(free.parts, ("hub", "motor"))
+        self.assertEqual(list(ps.check_k10_sweep(drive, _ctx(joints=[rotate, _drive_joint()]))), [])
+
+        rail = self._assembly(self._slide_scene(32.0), name="rail")
+        for kind, ranges, critical in (("linear", {"range_mm": [0, 25]}, (None, 25.0)),
+                                       ("cylindrical", {"range_mm": [0, 25]}, (None, 25.0)),
+                                       ("cylindrical", {"range_deg": [0, 90]}, ("angle", None))):
+            with self.subTest(kind=kind, ranges=sorted(ranges)):
+                slide = {"id": "slide", "parent": "rail", "child": "carriage", "kind": kind, "origin_mm": [0, 0, 0],
+                         "axis": [1, 0, 0], **ranges}
+                hit = self._one(list(ps.check_k10_sweep(rail, _ctx(joints=[slide]))), "K10-sweep", "blocker").measured
+                self.assertEqual(hit["critical_position_mm"], critical[1])
+                if critical[0] is None:
+                    self.assertEqual((hit["stationary_part"], hit["critical_angle_deg"], hit["angle_step_deg"]),
+                                     ("stop", None, None))
+                    self.assertEqual(hit["sample_count"], 26)
+                    self.assertTrue(math.isclose(hit["max_intersection_volume_mm3"], 3 * 10 * 5, rel_tol=1e-6), hit)
+                else:
+                    self.assertEqual(hit["stationary_part"], "rail")
+                    self.assertIsNotNone(hit["critical_angle_deg"])
+        undefined = list(ps.check_k10_sweep(assembly, _ctx(joints=[self._rotor_joint(range_deg=None)])))
+        self.assertEqual(_unverified_rows(undefined), [("K10-sweep", "joint_motion_undefined", {
+            "reason": "joint_motion_undefined", "joint_ids": ["drum"], "missing_fields": {"drum": ["range_deg"]}})])
+        self.assertEqual(cr.assemble_checks_report("v01", undefined, ["K10-sweep"])["summary"]["pass"], 0)
+
+    def test_tc20_k10_sweep_minimum_clearance_through_the_stroke(self) -> None:
+        hinge = {"id": "flap", "parent": "hub", "child": "flap", "kind": "revolute", "origin_mm": [0, 0, 0],
+                 "axis": [1, 0, 0], "range_deg": [0, 180]}
+        tip = math.hypot(20.0, 0.5)
+        for top, expected in ((22.0, "advisory"), (23.2, None)):
+            with self.subTest(top=top):
+                assembly = self._assembly([("frame", _slab(-10, 10, -25, 25, top, top + 2)),
+                                           ("flap", _slab(-5, 5, 2, 20, -0.5, 0.5)),
+                                           ("hub", Rot(0, 90, 0) * _column(1.5, -6.0, 6.0))], name=f"flap_{top}")
+                findings = list(ps.check_k10_sweep(assembly, _ctx(joints=[hinge])))
+                if expected is None:
+                    self.assertEqual(findings, [])
+                    tight = {"id": "kc_flap", "parts": ["flap", "frame"], "min_mm": 3.5}
+                    kc = self._one(list(ps.check_k10_sweep(assembly, _ctx(joints=[hinge], kcs=[tight]))),
+                                   "K10-sweep", "advisory").measured
+                    self.assertEqual((kc["limit_mm"], kc["limit_source"]), (3.5, "kcs.kc_flap"))
+                    continue
+                near = self._one(findings, "K10-sweep", "advisory")
+                m = near.measured
+                self.assertEqual((near.parts, m["limit_mm"], m["limit_source"]),
+                                 (("flap", "frame"), 2.5, "fab_overrides.sweep_clearance_min_mm"))
+                self.assertTrue(math.isclose(m["min_clearance_mm"], top - tip, abs_tol=0.02), m)
+                self.assertTrue(85.0 <= m["critical_angle_deg"] <= 92.0, m)
+                self.assertTrue(math.isclose(near.location_mm[2], top - m["min_clearance_mm"] / 2, abs_tol=0.1),
+                                near.location_mm)
+                self.assertEqual(cr.assemble_checks_report("v01", [near], ["K10-sweep"])["summary"]["pass"], 0)
+        slide = {"id": "slide", "parent": "rail", "child": "carriage", "kind": "linear", "origin_mm": [0, 0, 0],
+                 "axis": [1, 0, 0], "range_mm": [0, 25]}
+        for stop_x, expected in ((36.5, 1.5), (37.6, None)):
+            with self.subTest(stop_x=stop_x):
+                rail = self._assembly(self._slide_scene(stop_x), name=f"rail_{stop_x}")
+                findings = list(ps.check_k10_sweep(rail, _ctx(joints=[slide])))
+                if expected is None:
+                    self.assertEqual(findings, [])
+                    continue
+                m = self._one(findings, "K10-sweep", "advisory").measured
+                self.assertEqual((m["stationary_part"], m["critical_position_mm"], m["critical_angle_deg"]),
+                                 ("stop", 25.0, None))
+                self.assertTrue(math.isclose(m["min_clearance_mm"], expected, abs_tol=1e-6), m)
+
+
+CAD_TEST_CLASSES = (KinematicCadTests, KeepoutPcbCadTests, PlayAssemblySweepCadTests)
 
 
 class DelegationTests(unittest.TestCase):
     def test_cad_tests_delegate_to_the_venv(self) -> None:
-        CAD.assert_delegates(self, CAD_TEST_CLASSES, min_tc_tests=9)
+        CAD.assert_delegates(self, CAD_TEST_CLASSES, min_tc_tests=14)
 
 
 if __name__ == "__main__":
