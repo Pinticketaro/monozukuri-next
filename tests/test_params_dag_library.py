@@ -700,9 +700,20 @@ class ParamsDagTests(unittest.TestCase):
             diff_params_versions(v01, {"version": "v02"})
 
     def test_units_and_finding_contract(self) -> None:
-        self.assertEqual(len(VALID_UNITS), 30)
-        self.assertIn("N_mm", VALID_UNITS)
-        self.assertIn("N_per_mm", VALID_UNITS)
+        self.assertEqual(
+            VALID_UNITS,
+            {
+                "mm", "mm2", "mm3", "mm4",
+                "deg", "rad", "s", "Hz", "rpm", "rad_per_s",
+                "mm_per_s", "mm_per_s2",
+                "g", "kg", "g_per_cm3", "kg_per_m3", "kg_mm2",
+                "N", "N_mm", "N_m", "N_per_mm", "Pa", "kPa", "MPa",
+                "L_per_min", "mm3_per_s", "m3_per_h",
+                "C", "K", "1_per_K", "W", "K_per_W", "W_per_m_K", "W_per_m2_K",
+                "V", "A", "pct", "ratio", "count",
+            },
+        )
+        self.assertEqual(len(VALID_UNITS), 39)
         finding = CheckFinding(id="K7-cycle", severity="blocker", parts=(), measured={}, rule={},
                                suggested_action="x")
         self.assertIsNone(finding.to_dict()["location_mm"])
@@ -1710,6 +1721,58 @@ def _theory_spec(**overrides: object) -> Dict[str, object]:
     return spec
 
 
+def _cylinder_spec(**overrides: object) -> Dict[str, object]:
+    spec: Dict[str, object] = {
+        "variables": {
+            "bore_diameter": {"desc": "Cylinder bore", "unit": "mm", "min": 6.0, "max": 300.0},
+            "rod_diameter": {"desc": "Piston rod diameter", "unit": "mm", "min": 3.0, "max": 100.0},
+            "pressure": {"desc": "Supply pressure", "unit": "MPa", "min": 0.05, "max": 1.0},
+        },
+        "constraints": ["rod_diameter < bore_diameter", "rod_ratio <= 0.8"],
+        "formulas": {
+            "annulus_area": "pi / 4 * (bore_diameter ** 2 - rod_diameter ** 2)",
+            "rod_ratio": "rod_diameter / bore_diameter",
+            "pull_force": "pressure * annulus_area",
+        },
+        "outputs": {"pull_force": "N"},
+        "test_cases": [
+            {
+                "name": "bore_40_rod_16",
+                "source_ref": "p. 2, theoretical output table",
+                "inputs": {"bore_diameter": 40.0, "rod_diameter": 16.0, "pressure": 0.5},
+                "expected": {"pull_force": 527.79},
+                "rel_tol": 0.001,
+            }
+        ],
+    }
+    spec.update(overrides)
+    return spec
+
+
+def _fastener_spec(**overrides: object) -> Dict[str, object]:
+    spec: Dict[str, object] = {
+        "variables": {
+            "preload": {"desc": "Preload of one fastener", "unit": "N", "min": 0.0, "max": 50000.0},
+            "n_fasteners": {"desc": "Number of fasteners", "unit": "count", "min": 1, "max": 10, "integer": True},
+            "separation_critical": {"desc": "1 if the joint must not separate", "unit": "count", "min": 0,
+                                    "max": 1, "default": 0, "binary": True},
+        },
+        "formulas": {"total_preload": "preload * n_fasteners * (1 - 0.1 * separation_critical)"},
+        "outputs": {"total_preload": "N"},
+        "test_cases": [
+            {
+                "name": "four_bolts_critical",
+                "source_ref": "Sec. 4.3, Eq. 26",
+                "inputs": {"preload": 1000.0, "n_fasteners": 4, "separation_critical": 1},
+                "expected": {"total_preload": 3600.0},
+                "rel_tol": 0.001,
+            }
+        ],
+    }
+    spec.update(overrides)
+    return spec
+
+
 def _card_text(
     card_id: str,
     spec: Optional[Dict[str, object]] = None,
@@ -1745,7 +1808,8 @@ def _write_text(directory: Path, name: str, text: str) -> Path:
 
 
 def _pdf_bytes(
-    pages: Sequence[Sequence[str]], *, outline: Sequence[Tuple[str, int]] = (), image_only: bool = False
+    pages: Sequence[Sequence[str]], *, outline: Sequence[Tuple[str, int]] = (), image_only: bool = False,
+    outline_fit: bytes = b"/Fit",
 ) -> bytes:
     objs: List[bytes] = []
 
@@ -1781,7 +1845,9 @@ def _pdf_bytes(
         root = add(b"")
         items = [add(b"") for _ in outline]
         for i, ((title, page_no), oid) in enumerate(zip(outline, items)):
-            body = b"<< /Title (%s) /Parent %d 0 R /Dest [%d 0 R /Fit]" % (esc(title), root, page_ids[page_no - 1])
+            body = b"<< /Title (%s) /Parent %d 0 R /Dest [%d 0 R %s]" % (
+                esc(title), root, page_ids[page_no - 1], outline_fit
+            )
             if i > 0:
                 body += b" /Prev %d 0 R" % items[i - 1]
             if i + 1 < len(items):
@@ -1876,6 +1942,16 @@ class TheoryCardTests(unittest.TestCase):
         self.user_dir = self.library / "theory"
         self.dev_dir = self.base / "dev_theory"
         self.cards = self.base / "cards"
+
+    def _pypdf_python_or_skip(self) -> str:
+        py = _pypdf_python()
+        if py is not None:
+            return py
+        message = "pypdf is not available; the PDF cases need ~/.monozukuri-next/venv or MNX_TEST_PYPDF_PYTHON"
+        # 理由: CI は pypdf を入れてこの変数を立てる。入れ忘れで PDF の場合が黙って飛ばされないよう、失敗にする
+        if os.environ.get("MNX_TEST_REQUIRE_PYPDF") == "1":
+            self.fail(message + " (MNX_TEST_REQUIRE_PYPDF=1)")
+        self.skipTest(message)
 
     def tearDown(self) -> None:
         self._tmp.cleanup()
@@ -2253,9 +2329,7 @@ class TheoryCardTests(unittest.TestCase):
 
     def test_tc26_inspect_pdf_excerpt_scan_range_and_encryption(self) -> None:
         pdf, scan = self._inspect_pdfs()
-        py = _pypdf_python()
-        if py is None:
-            self.skipTest("pypdf is not available; the PDF cases need ~/.monozukuri-next/venv or MNX_TEST_PYPDF_PYTHON")
+        py = self._pypdf_python_or_skip()
         out = self._json("theory", "inspect", str(pdf), "--query", "bend allowance", python=py)
         self.assertEqual((out["kind"], out["page_count"], out["text_layer"], out["selected_by"]),
                          ("pdf", 8, True, "query"))
@@ -2388,6 +2462,197 @@ class TheoryCardTests(unittest.TestCase):
             elapsed = time.monotonic() - started
         self.assertEqual(res.returncode, 11, res.stderr + res.stdout)
         self.assertLess(elapsed, 10.0)
+
+    def test_tc29_constraints_between_variables_and_new_units(self) -> None:
+        check = theory.check_card_text(_card_text("cylinder_pull", _cylinder_spec(), topics=("cylinder",)))
+        self.assertEqual(check.errors, ())
+        assert check.card is not None
+        self.assertEqual(check.card.to_dict()["constraints"], ["rod_diameter < bore_diameter", "rod_ratio <= 0.8"])
+        thermal = _theory_spec(
+            variables={
+                "power": {"desc": "Heat loss", "unit": "W", "min": 0.0, "max": 500.0},
+                "resistance": {"desc": "Thermal resistance", "unit": "K_per_W", "min": 0.01, "max": 10.0},
+                "flow": {"desc": "Fan air flow", "unit": "m3_per_h", "min": 1.0, "max": 1000.0},
+            },
+            formulas={"rise": "power * resistance", "air_flow": "flow * 1000 / 60"},
+            outputs={"rise": "K", "air_flow": "L_per_min"},
+            test_cases=[{"name": "fan", "source_ref": "p. 4, Example 2",
+                         "inputs": {"power": 50.0, "resistance": 0.4, "flow": 60.0},
+                         "expected": {"rise": 20.0, "air_flow": 1000.0}, "rel_tol": 0.001}],
+        )
+        self.assertEqual(theory.check_card_text(_card_text("enclosure_heat", thermal)).errors, ())
+
+        case = _cylinder_spec()["test_cases"][0]
+        assert isinstance(case, dict)
+        bad = {
+            "empty": (_cylinder_spec(constraints=[]), "constraints: must be a non-empty array"),
+            "not_text": (_cylinder_spec(constraints=[1]), "constraints[0]: must be a non-empty condition string"),
+            "duplicate": (_cylinder_spec(constraints=["rod_diameter < bore_diameter"] * 2),
+                          "constraints[1]: duplicate condition"),
+            "number": (_cylinder_spec(constraints=["bore_diameter - rod_diameter"]), "constraints[0]: a condition"),
+            "if_else": (_cylinder_spec(constraints=["rod_diameter < (bore_diameter if pressure > 0.5 else 10)"]),
+                        "'a if c else b' is not allowed in a constraint"),
+            "no_names": (_cylinder_spec(constraints=["1 < 2"]), "must use at least one variable or formula"),
+            "unknown": (_cylinder_spec(constraints=["stroke < 100"]), "constraints[0]: unknown names ['stroke']"),
+            "unknown_table": (_cylinder_spec(constraints=["rod_diameter < lookup('max_rod', bore_diameter)"]),
+                              "constraints[0]: unknown tables ['max_rod']"),
+            "case_breaks": (_cylinder_spec(test_cases=[dict(case, inputs={"bore_diameter": 10.0, "rod_diameter": 20.0,
+                                                                           "pressure": 0.5})]),
+                            "inputs break constraint 'rod_diameter < bore_diameter'"),
+            "skipped_formula": (_cylinder_spec(constraints=["bore_diameter > 0 or rod_ratio <= 0.8"]),
+                                "formulas.rod_ratio: no test case evaluates this formula"),
+            "gate_only_variable": (_cylinder_spec(
+                variables=dict(_cylinder_spec()["variables"],
+                               stroke={"desc": "Stroke", "unit": "mm", "min": 1.0, "max": 500.0, "default": 50.0}),
+                constraints=["stroke <= 20 * bore_diameter"],
+            ), "variables.stroke: is not used by any output formula"),
+            "dead": (_cylinder_spec(formulas=dict(_cylinder_spec()["formulas"], spare="bore_diameter * 2")),
+                     "formulas.spare: is not used by any output or constraint"),
+        }
+        for name, (spec, needle) in bad.items():
+            with self.subTest(name=name):
+                errors = theory.check_card_text(_card_text("bad_card", spec)).errors
+                self.assertTrue(any(needle in e for e in errors), errors)
+
+        _write_text(self.user_dir, "cylinder_pull.md", _card_text("cylinder_pull", _cylinder_spec()))
+        ok = self._json("theory", "eval", "cylinder_pull", "--inputs",
+                        '{"bore_diameter": 40, "rod_diameter": 16, "pressure": 0.5}')
+        self.assertAlmostEqual(ok["outputs"]["pull_force"]["value"], 527.788, places=2)
+        for inputs in ('{"bore_diameter": 10, "rod_diameter": 20, "pressure": 0.5}',
+                       '{"bore_diameter": 400, "rod_diameter": 380, "pressure": 0.5}'):
+            with self.subTest(inputs=inputs):
+                out = self._json("theory", "eval", "cylinder_pull", "--inputs", inputs, "--allow-out-of-bounds",
+                                 code=1)
+                self.assertTrue(any("inputs break constraint" in e for e in out["errors"]), out)
+        card = theory.resolve_card(self._layers(), "cylinder_pull").card
+        with self.assertRaises(theory.TheoryConstraintError) as ctx:
+            theory.evaluate_card(card, {"bore_diameter": 20.0, "rod_diameter": 18.0, "pressure": 0.5})
+        self.assertEqual(ctx.exception.errors, ("inputs break constraint 'rod_ratio <= 0.8'",))
+        zero_bore = {"bore_diameter": 0.0, "rod_diameter": 10.0, "pressure": 0.5}
+        for order in (["rod_diameter < bore_diameter", "rod_ratio <= 0.8"],
+                      ["rod_ratio <= 0.8", "rod_diameter < bore_diameter"]):
+            with self.subTest(order=order):
+                check = theory.check_card_text(_card_text("cylinder_pull", _cylinder_spec(constraints=order)))
+                assert check.card is not None
+                with self.assertRaises(theory.TheoryConstraintError) as ctx:
+                    theory.evaluate_card(check.card, zero_bore, allow_out_of_bounds=True)
+                self.assertEqual(ctx.exception.errors, ("inputs break constraint 'rod_diameter < bore_diameter'",))
+        with self.assertRaises(theory.TheoryEvalError):
+            theory.evaluate_card(
+                theory.check_card_text(_card_text("cylinder_pull", _cylinder_spec(
+                    constraints=["rod_ratio <= 0.8"]))).card,
+                zero_bore, allow_out_of_bounds=True,
+            )
+
+    def test_tc30_integer_and_binary_variables(self) -> None:
+        check = theory.check_card_text(_card_text("bolt_group", _fastener_spec(), topics=("preload",)))
+        self.assertEqual(check.errors, ())
+        variables = _fastener_spec()["variables"]
+        assert isinstance(variables, dict)
+        case = _fastener_spec()["test_cases"][0]
+        assert isinstance(case, dict)
+
+        def with_var(name: str, **changes: object) -> Dict[str, object]:
+            spec = dict(variables[name])
+            spec.update(changes)
+            return _fastener_spec(variables=dict(variables, **{name: spec}))
+
+        bad = {
+            "flag_type": (with_var("n_fasteners", integer="yes"), "variables.n_fasteners.integer: must be true or false"),
+            "binary_range": (with_var("separation_critical", max=2), "a binary variable takes 0 or 1"),
+            "binary_min": (with_var("separation_critical", min=1, default=1), "a binary variable takes 0 or 1"),
+            "binary_not_integer": (with_var("separation_critical", integer=False),
+                                   "a binary variable is a whole number"),
+            "fraction_min": (with_var("n_fasteners", min=0.5), "variables.n_fasteners.min: 0.5 is not a whole number"),
+            "fraction_default": (with_var("n_fasteners", default=2.5),
+                                 "variables.n_fasteners.default: 2.5 is not a whole number"),
+            "case_fraction": (_fastener_spec(test_cases=[dict(case, inputs={"preload": 1000.0, "n_fasteners": 1.5})]),
+                              "inputs.n_fasteners: 1.5 must be a whole number"),
+            "case_flag": (_fastener_spec(test_cases=[dict(case, inputs={"preload": 1000.0, "n_fasteners": 2,
+                                                                         "separation_critical": 0.3})]),
+                          "inputs.separation_critical: 0.3 must be 0 or 1"),
+        }
+        for name, (spec, needle) in bad.items():
+            with self.subTest(name=name):
+                errors = theory.check_card_text(_card_text("bad_card", spec)).errors
+                self.assertTrue(any(needle in e for e in errors), errors)
+
+        _write_text(self.user_dir, "bolt_group.md", _card_text("bolt_group", _fastener_spec()))
+        out = self._json("theory", "eval", "bolt_group", "--inputs", '{"preload": 1000, "n_fasteners": 3}')
+        self.assertEqual((out["status"], out["outputs"]["total_preload"]["value"]), ("calculated", 3000.0))
+        out = self._json("theory", "eval", "bolt_group", "--inputs", '{"preload": 1000, "n_fasteners": 12}', code=1)
+        self.assertTrue(any("outside the card's range" in e for e in out["errors"]), out)
+        out = self._json("theory", "eval", "bolt_group", "--inputs", '{"preload": 1000, "n_fasteners": 12}',
+                         "--allow-out-of-bounds")
+        self.assertEqual(out["status"], "provisional")
+        for inputs, needle in (('{"preload": 1000, "n_fasteners": 1.5}', "must be a whole number"),
+                               ('{"preload": 1000, "n_fasteners": 2, "separation_critical": 0.3}', "must be 0 or 1"),
+                               ('{"preload": 1000, "n_fasteners": 2, "separation_critical": 2}', "must be 0 or 1")):
+            with self.subTest(inputs=inputs):
+                out = self._json("theory", "eval", "bolt_group", "--inputs", inputs, "--allow-out-of-bounds", code=1)
+                self.assertTrue(any(needle in e for e in out["errors"]), out)
+
+    def test_tc31_inspect_warns_on_garbled_text_and_keeps_stderr_quiet(self) -> None:
+        dense = "Tolerance +0.012 -0.004 +0.018 -0.007 +0.021 -0.009"
+        long_text = "Shaft fits for general machine parts and their usual allowances. " * 40
+        texts = {0: dense.replace("+", "\u02b4").replace("-", "\u02b5"), 1: "Fit H7 with one sign \u02b4 only",
+                 2: long_text + "\u02b4" * 12, 3: long_text + "\u02b4" * 5, 4: "Private \ue000\ue001\ue002 glyphs"}
+        excerpts = [{"page": i + 1} for i in range(5)]
+        warning = theory._text_quality_warning(excerpts, texts)
+        assert warning is not None
+        self.assertIn("Pages [1, 3, 5]", warning)
+        self.assertIn("U+02B4", warning)
+        self.assertIn("U+E000", warning)
+        self.assertIsNone(theory._text_quality_warning([{"page": 2}], texts))
+        self.assertIsNone(theory._text_quality_warning([{"page": 1}], {0: "Tolerance \u03c3 = 120 MPa, \u03c4 = 80 MPa"}))
+
+        py = self._pypdf_python_or_skip()
+        pdf = self.base / "fits.pdf"
+        pdf.write_bytes(_pdf_bytes([[dense, dense], ["Plain page without signs"]], outline=[("Fits", 1)],
+                                   outline_fit=b"/NoSuchFit 0"))
+        garble = (
+            "import runpy, sys, pypdf\n"
+            "original = pypdf.PageObject.extract_text\n"
+            "def garbled(self, *args, **kwargs):\n"
+            "    return original(self, *args, **kwargs).replace('+', '\\u02b4').replace('-', '\\u02b5')\n"
+            "pypdf.PageObject.extract_text = garbled\n"
+            "sys.argv = sys.argv[1:]\n"
+            "runpy.run_path(sys.argv[0], run_name='__main__')\n"
+        )
+        env = {k: v for k, v in os.environ.items() if k not in ("PYTHONPATH", "MNX_HOME")}
+        env.update(HOME=str(self.home), MNX_HOME=str(self.mnx_home))
+        control = subprocess.run([py, "-I", "-c", "import sys, pypdf; pypdf.PdfReader(sys.argv[1]).outline", str(pdf)],
+                                 capture_output=True, text=True, env=env, timeout=120)
+        self.assertIn("Unknown destination", control.stderr)
+        res = subprocess.run([py, "-c", garble, str(LIBRARY_SCRIPT), "theory", "inspect", str(pdf), "--pages", "1-2",
+                              "--json"], capture_output=True, text=True, env=env, timeout=120)
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        out = json.loads(res.stdout)
+        self.assertIn("Pages [1]", out["text_quality_warning"])
+        self.assertEqual(out["outline"], [{"depth": 0, "title": "Fits", "page": 1}])
+        self.assertEqual(res.stderr, "")
+        res = subprocess.run([py, "-c", garble, str(LIBRARY_SCRIPT), "theory", "inspect", str(pdf), "--pages", "1"],
+                             capture_output=True, text=True, env=env, timeout=120)
+        self.assertEqual(res.returncode, 0, res.stderr + res.stdout)
+        self.assertIn("warning: Pages [1]", res.stdout)
+        clean = self._json("theory", "inspect", str(pdf), "--pages", "1-2", python=py)
+        self.assertNotIn("text_quality_warning", clean)
+
+    def test_tc32_registered_cards_and_index_are_world_readable(self) -> None:
+        if os.name == "nt":
+            self.skipTest("POSIX file modes")
+        card = self._card("lever_moment")
+        old = os.umask(0o077)
+        try:
+            result = theory.register_card(card, theory.TheoryLayer(theory.LAYER_USER, self.user_dir))
+            theory.register_card(card, theory.TheoryLayer(theory.LAYER_USER, self.user_dir), overwrite=True)
+        finally:
+            os.umask(old)
+        for path in (result.path, result.index_path):
+            with self.subTest(path=path.name):
+                self.assertEqual(path.stat().st_mode & 0o777, 0o644)
+        self.assertEqual(result.index_path.read_text(encoding="utf-8"),
+                         theory.render_index(theory.build_theory_index(self.user_dir)[0]))
 
     def test_tc28_layer_boundary_stdlib_imports_comments_and_ai_words(self) -> None:
         py_files = [MNX_CORE_DIR / name for name in NEW_CORE_MODULES] + [LIBRARY_SCRIPT]
@@ -2654,9 +2919,7 @@ class TheoryCardTests(unittest.TestCase):
                     self.assertNotIn("pypdf", str(ctx.exception))
 
     def test_review2_repro_selected_pages_without_text_are_not_called_a_scanned_pdf(self) -> None:
-        py = _pypdf_python()
-        if py is None:
-            self.skipTest("pypdf is not available; the PDF cases need ~/.monozukuri-next/venv or MNX_TEST_PYPDF_PYTHON")
+        py = self._pypdf_python_or_skip()
         body = ["Bend allowance for a 90 degree bend, Eq. 4: BA = A (R + K T), Table 2 K-factor by material"]
         pdf = self.base / "figure_page.pdf"
         pdf.write_bytes(_pdf_bytes([body, ["12"], body]))

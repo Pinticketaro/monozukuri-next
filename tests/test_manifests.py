@@ -16,6 +16,8 @@ from urllib.parse import unquote
 REPO_ROOT = Path(__file__).resolve().parent.parent
 PLUGIN_NAME = "monozukuri-next"
 EXPECTED_LICENSE = "UNLICENSED"
+# 理由: プラグインのスクリプトはシステムの Python 3.9 以上から呼ばれ、mnx_core・mnx_pro も CAD ライブラリ以外はそこで読み込まれる（v0.1.0_setup_env.md、run_audit.py）ので、全ファイルを 3.9 の構文にする。3.12 以降の ast.parse の feature_version は PEP 701 の f-string を通すので、正確な判定は 3.9 で動かしたとき（CI の test-host-floor と dev_check.py の 1b）
+HOST_PYTHON_FLOOR = (3, 9)
 EXPECTED_SKILLS = (
     "monozukuri-next-setup",
     "monozukuri-next-design",
@@ -790,6 +792,21 @@ def check_python_comments(py_files: Sequence[Path]) -> List[str]:
     return errors
 
 
+def check_python_syntax_floor(py_files: Sequence[Path], floor: Tuple[int, int] = HOST_PYTHON_FLOOR) -> List[str]:
+    errors: List[str] = []
+    for py_path in py_files:
+        try:
+            text = py_path.read_text(encoding="utf-8")
+            ast.parse(text, filename=str(py_path), feature_version=floor)
+        except (UnicodeDecodeError, OSError) as exc:
+            errors.append(f"{py_path}: read/decode error: {exc}")
+        except SyntaxError as exc:
+            errors.append(f"{py_path}:{exc.lineno}: not valid Python {floor[0]}.{floor[1]} syntax: {exc.msg}")
+        except ValueError as exc:
+            errors.append(f"{py_path}: not valid Python {floor[0]}.{floor[1]} source: {exc}")
+    return errors
+
+
 def collect_repo_files(repo_root: Path) -> Tuple[List[Path], List[Path], List[Path]]:
     md_files: List[Path] = []
     json_files: List[Path] = []
@@ -844,6 +861,11 @@ class TestRepositoryGate(unittest.TestCase):
     def test_python_comment_convention(self) -> None:
         _, _, py_files = collect_repo_files(REPO_ROOT)
         errors = check_python_comments(py_files)
+        self.assertEqual(errors, [], "\n".join(errors))
+
+    def test_python_syntax_host_floor(self) -> None:
+        _, _, py_files = collect_repo_files(REPO_ROOT)
+        errors = check_python_syntax_floor(py_files)
         self.assertEqual(errors, [], "\n".join(errors))
 
 
@@ -1005,6 +1027,20 @@ class TestGateLogic(unittest.TestCase):
             errors = check_skills(root, "")
             self.assertTrue(any("bilingual" in err for err in errors))
             self.assertTrue(any("metadata.version" in err for err in errors))
+
+    def test_python_syntax_floor_rejects_newer_syntax(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ok = Path(tmp) / "ok.py"
+            ok.write_text("if (n := 3) > 2:\n    x: 'int | None' = None\n", encoding="utf-8")
+            new_syntax = Path(tmp) / "new_syntax.py"
+            new_syntax.write_text("match 1:\n    case 1:\n        pass\n", encoding="utf-8")
+            null_byte = Path(tmp) / "null_byte.py"
+            null_byte.write_bytes(b"x = 1\x00\n")
+            errors = check_python_syntax_floor([ok, new_syntax, null_byte])
+            self.assertEqual(len(errors), 2, errors)
+            self.assertIn("new_syntax.py:", errors[0])
+            self.assertIn("not valid Python 3.9 syntax", errors[0])
+            self.assertIn("null_byte.py", errors[1])
 
     def test_unlicensed_gate_rejects_mit(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

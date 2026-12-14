@@ -7,14 +7,23 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        python-version: ["3.9", "3.13"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: ${{ matrix.python-version }}
+          python-version: "3.13"
+      - name: Install pypdf pinned by the setup skill
+        run: python -m pip install --disable-pip-version-check -c plugins/monozukuri-next/skills/monozukuri-next-setup/requirements-venv.txt pypdf
       - name: Run zero-token mechanical gate
+        env:
+          MNX_TEST_REQUIRE_PYPDF: "1"
+        run: python -m unittest discover -s tests -v
+
+  test-host-floor:
+    runs-on: ubuntu-latest
+    # 理由: setup-python には ubuntu-latest（26.04）向けの Python 3.9 が無い。ホストの下限 3.9 は公式イメージの中で確かめる。pypdf 7 系は 3.10 以上なので、PDF の場合は上のジョブで確かめる
+    container: python:3.9-slim
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run zero-token mechanical gate on the host floor Python
         run: python -m unittest discover -s tests -v

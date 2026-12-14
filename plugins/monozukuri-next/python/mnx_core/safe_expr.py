@@ -152,6 +152,14 @@ class CompiledExpr:
     _body: ast.expr = field(repr=False, compare=False)
 
 
+@dataclass(frozen=True)
+class CompiledCondition:
+    source: str
+    refs: FrozenSet[str]
+    table_refs: FrozenSet[str]
+    _body: ast.expr = field(repr=False, compare=False)
+
+
 def _check_size(tree: ast.Expression) -> None:
     stack: List[Tuple[ast.AST, int]] = [(tree.body, 1)]
     count = 0
@@ -277,7 +285,7 @@ class _Checker:
             self.num(arg)
 
 
-def compile_expr(expr: str, *, allow_tables: bool = False) -> CompiledExpr:
+def _parse_expr_tree(expr: str) -> ast.Expression:
     if type(expr) is not str:
         raise ExprSyntaxError("expression must be a string")
     if len(expr) > MAX_EXPR_LENGTH:
@@ -289,9 +297,26 @@ def compile_expr(expr: str, *, allow_tables: bool = False) -> CompiledExpr:
     except (SyntaxError, ValueError, RecursionError, MemoryError, OverflowError) as exc:
         raise ExprSyntaxError(f"cannot parse expression: {exc}") from None
     _check_size(tree)
+    return tree
+
+
+def compile_expr(expr: str, *, allow_tables: bool = False) -> CompiledExpr:
+    tree = _parse_expr_tree(expr)
     checker = _Checker(allow_tables)
     checker.num(tree.body)
     return CompiledExpr(
+        source=expr,
+        refs=frozenset(checker.refs),
+        table_refs=frozenset(checker.table_refs),
+        _body=tree.body,
+    )
+
+
+def compile_condition(expr: str, *, allow_tables: bool = False) -> CompiledCondition:
+    tree = _parse_expr_tree(expr)
+    checker = _Checker(allow_tables)
+    checker.cond(tree.body)
+    return CompiledCondition(
         source=expr,
         refs=frozenset(checker.refs),
         table_refs=frozenset(checker.table_refs),

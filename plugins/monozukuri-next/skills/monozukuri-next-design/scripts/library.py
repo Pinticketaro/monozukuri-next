@@ -258,6 +258,8 @@ def _cmd_theory_inspect(args: argparse.Namespace, paths: env_setup.EnvPaths) -> 
         lines.append(f"{'  ' * int(entry['depth'])}- {entry['title']} (p. {entry['page']})")
     if "guidance" in report:
         lines.append(str(report["guidance"]))
+    if "text_quality_warning" in report:
+        lines.append(f"warning: {report['text_quality_warning']}")
     excerpts = report["pages"]
     assert isinstance(excerpts, list)
     for page in excerpts:

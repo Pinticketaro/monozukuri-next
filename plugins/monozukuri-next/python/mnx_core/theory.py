@@ -3,14 +3,17 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
+import logging
 import os
 import re
 import struct
 import tempfile
+import unicodedata
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
-from typing import BinaryIO, Dict, FrozenSet, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import BinaryIO, Dict, FrozenSet, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 
 from . import env_setup
 from .library_store import is_within
@@ -23,12 +26,14 @@ from .params_dag import (
 )
 from .safe_expr import (
     IDENTIFIER_RE,
+    CompiledCondition,
     CompiledExpr,
     ExprError,
     ExprEvalError,
     _compile_tables,
     _Evaluator,
     _finite,
+    compile_condition,
     compile_expr,
     is_finite_real,
     is_reserved_identifier,
@@ -52,9 +57,9 @@ FRONTMATTER_REQUIRED: Tuple[str, ...] = (
     "id", "domain", "title", "topics", "processes", "source", "provenance", "units",
 )
 FRONTMATTER_KEYS: FrozenSet[str] = frozenset(FRONTMATTER_REQUIRED) | {"schema_version"}
-SPEC_KEYS: FrozenSet[str] = frozenset({"variables", "tables", "formulas", "outputs", "test_cases"})
+SPEC_KEYS: FrozenSet[str] = frozenset({"variables", "tables", "constraints", "formulas", "outputs", "test_cases"})
 SPEC_REQUIRED: Tuple[str, ...] = ("variables", "formulas", "outputs", "test_cases")
-VARIABLE_KEYS: FrozenSet[str] = frozenset({"desc", "unit", "min", "max", "default"})
+VARIABLE_KEYS: FrozenSet[str] = frozenset({"desc", "unit", "min", "max", "default", "integer", "binary"})
 VARIABLE_REQUIRED: Tuple[str, ...] = ("desc", "unit", "min", "max")
 TEST_CASE_KEYS: FrozenSet[str] = frozenset({"name", "source_ref", "inputs", "expected", "abs_tol", "rel_tol"})
 TEST_CASE_REQUIRED: Tuple[str, ...] = ("name", "source_ref", "inputs", "expected")
@@ -85,6 +90,14 @@ DEFAULT_INSPECT_PAGES = 5
 MAX_INSPECT_PAGES = 10
 # 理由: 空白を除いた文字が 1 ページ平均 20 文字未満なら、ページ番号やヘッダーだけが文字で本文は画像のスキャン PDF とみなす（仕様書 §2-4）
 SCAN_MIN_CHARS_PER_PAGE = 20
+# 理由: 独自の ToUnicode CMap の PDF では、符号や和文が IPA 拡張・修飾文字・キリル文字・私用領域に化ける（JIS B 0401 の抜粋で + - ± が ʴ ʵ ʶ）。正しい抜粋にもまれに混じる 1〜2 文字（˚ など）では警告せず、表のように符号が密なページ（空白を除いて 2% 以上）か、長いページで 10 文字以上化けたときに警告する
+TEXT_QUALITY_MIN_SUSPECT_CHARS = 3
+TEXT_QUALITY_SUSPECT_RATIO = 0.02
+TEXT_QUALITY_ABS_SUSPECT_CHARS = 10
+TEXT_QUALITY_SUSPECT_RANGES: Tuple[Tuple[int, int], ...] = ((0x0250, 0x02FF), (0x0400, 0x04FF))
+TEXT_QUALITY_MAX_SAMPLES = 8
+# 理由: 一時ファイルは 0600 で作られる。同梱や共有のフォルダのカードと index.json を、ほかの利用者やコンテナからも読めるようにする
+REGISTERED_FILE_MODE = 0o644
 # 理由: 抜粋 1 ページの文字数の上限。教科書の 1 ページは 3〜5 千字で、表の多いページでも 8 千字に収まる。会話の文脈を食いつぶさない
 MAX_PAGE_TEXT_CHARS = 8000
 MAX_OUTLINE_ENTRIES = 100
@@ -140,6 +153,10 @@ class TheoryInputError(TheoryValidationError):
 
 
 class TheoryBoundsError(TheoryInputError):
+    pass
+
+
+class TheoryConstraintError(TheoryInputError):
     pass
 
 
@@ -238,6 +255,8 @@ class TheoryCard:
     sha256: str
     _compiled: Mapping[str, CompiledExpr] = field(repr=False, compare=False)
     _compiled_tables: Mapping[str, object] = field(repr=False, compare=False)
+    constraints: Tuple[str, ...] = ()
+    _compiled_constraints: Tuple[CompiledCondition, ...] = field(default=(), repr=False, compare=False)
 
     def signature(self) -> Tuple[str, FrozenSet[str], FrozenSet[str], FrozenSet[str]]:
         return (self.domain, frozenset(self.topics), frozenset(self.variables), frozenset(self.outputs))
@@ -261,6 +280,7 @@ class TheoryCard:
         out = self.index_entry()
         out.update(
             variables={k: dict(v) for k, v in self.variables.items()},
+            constraints=list(self.constraints),
             outputs={k: v for k, v in self.outputs.items()},
             formulas=dict(self.formulas),
             tables=sorted(self.tables),
@@ -477,9 +497,40 @@ def _check_variables(raw: object, errors: List[str]) -> Dict[str, Dict[str, obje
                 errors.append(f"{label}: min {lo!r} is greater than max {hi!r}")
             elif "default" in spec and not (lo <= float(spec["default"]) <= hi):
                 errors.append(f"{label}.default: {spec['default']!r} is outside [{lo!r}, {hi!r}]")
+        flags_ok = True
+        for key in ("integer", "binary"):
+            if key in spec and type(spec[key]) is not bool:
+                errors.append(f"{label}.{key}: must be true or false")
+                flags_ok = False
+        if flags_ok and spec.get("binary") is True and spec.get("integer") is False:
+            errors.append(f"{label}: a binary variable is a whole number; drop 'integer': false")
+        elif flags_ok and bounds_ok:
+            errors.extend(_whole_number_spec_errors(label, spec))
         if len(errors) == before:
             out[name] = spec
     return out
+
+
+def _whole_number_kind(spec: Mapping[str, object]) -> Optional[str]:
+    if spec.get("binary") is True:
+        return "binary"
+    if spec.get("integer") is True:
+        return "integer"
+    return None
+
+
+def _whole_number_spec_errors(label: str, spec: Mapping[str, object]) -> List[str]:
+    kind = _whole_number_kind(spec)
+    if kind is None:
+        return []
+    if kind == "binary" and not ("min" in spec and "max" in spec and float(spec["min"]) == 0.0
+                                 and float(spec["max"]) == 1.0):
+        return [f"{label}: a binary variable takes 0 or 1; set min 0 and max 1"]
+    return [
+        f"{label}.{key}: {spec[key]!r} is not a whole number ('{kind}': true)"
+        for key in ("min", "max", "default")
+        if key in spec and not float(spec[key]).is_integer()
+    ]
 
 
 def _cycle_path(start: str, graph: Mapping[str, Set[str]]) -> Optional[Tuple[str, ...]]:
@@ -567,9 +618,50 @@ def _check_outputs(raw: object, formulas: Mapping[str, object], errors: List[str
     return out
 
 
-def _reached_formulas(compiled: Mapping[str, CompiledExpr], outputs: Mapping[str, str]) -> Set[str]:
+def _check_constraints(
+    raw: object, known: Set[str], tables: Optional[Mapping[str, object]], errors: List[str]
+) -> List[CompiledCondition]:
+    if not isinstance(raw, list) or not raw:
+        errors.append("constraints: must be a non-empty array of condition strings (leave the key out when there are none)")
+        return []
+    compiled: List[CompiledCondition] = []
+    seen: Set[str] = set()
+    for i, expr in enumerate(raw):
+        label = f"constraints[{i}]"
+        if not _is_nonempty_str(expr):
+            errors.append(f"{label}: must be a non-empty condition string")
+            continue
+        if expr in seen:
+            errors.append(f"{label}: duplicate condition {expr!r}")
+            continue
+        seen.add(expr)
+        try:
+            comp = compile_condition(expr, allow_tables=True)
+        except ExprError as exc:
+            errors.append(f"{label}: {exc}")
+            continue
+        # 理由: 条件式の分岐は検算の計算例で両側の到達を確かめられない。条件は and / or / not で書ける
+        if any(isinstance(node, ast.IfExp) for node in ast.walk(comp._body)):
+            errors.append(f"{label}: 'a if c else b' is not allowed in a constraint; combine conditions with and / or")
+            continue
+        if not comp.refs:
+            errors.append(f"{label}: must use at least one variable or formula")
+            continue
+        unknown = sorted(comp.refs - known)
+        if unknown:
+            errors.append(f"{label}: unknown names {unknown}")
+            continue
+        missing_tables = sorted(comp.table_refs - set(tables)) if tables is not None else []
+        if missing_tables:
+            errors.append(f"{label}: unknown tables {missing_tables}")
+            continue
+        compiled.append(comp)
+    return compiled
+
+
+def _reached_formulas(compiled: Mapping[str, CompiledExpr], roots: Iterable[str]) -> Set[str]:
     reached: Set[str] = set()
-    todo = [k for k in outputs if k in compiled]
+    todo = [k for k in roots if k in compiled]
     while todo:
         name = todo.pop()
         if name in reached:
@@ -666,6 +758,13 @@ def _input_errors(
             errors.append(f"inputs.{key}: must be a finite number")
             continue
         spec = variables[key]
+        kind = _whole_number_kind(spec)
+        if kind == "binary" and float(value) not in (0.0, 1.0):
+            errors.append(f"inputs.{key}: {value!r} must be 0 or 1 (a binary variable)")
+            continue
+        if kind == "integer" and not float(value).is_integer():
+            errors.append(f"inputs.{key}: {value!r} must be a whole number (an integer variable)")
+            continue
         lo, hi = float(spec["min"]), float(spec["max"])
         if require_bounds and not (lo <= float(value) <= hi):
             errors.append(f"inputs.{key}: {value!r} is outside [{lo!r}, {hi!r}]")
@@ -748,6 +847,27 @@ def _input_values(card: TheoryCard, inputs: Mapping[str, object]) -> Dict[str, f
     return values
 
 
+def _broken_constraints(card: TheoryCard, run: _Run, table_hits: Optional[Set[str]]) -> List[str]:
+    broken: List[str] = []
+    failures: List[str] = []
+    for compiled in card._compiled_constraints:
+        evaluator = _Evaluator(run, card._compiled_tables, table_hits)
+        try:
+            holds = evaluator.cond(compiled._body)
+        except ExprError as exc:
+            failures.append(f"constraint '{compiled.source}': {exc}")
+            continue
+        except (ArithmeticError, ValueError, TypeError) as exc:
+            failures.append(f"constraint '{compiled.source}': {exc}")
+            continue
+        if not holds:
+            broken.append(f"inputs break constraint '{compiled.source}'")
+    # 理由: 制約を破る入力では、別の制約の式がゼロ除算などで評価できないことがある。並べ方によらず、破った制約を先に伝える
+    if failures and not broken:
+        raise ExprEvalError(failures[0])
+    return broken
+
+
 def _run_outputs(
     card: TheoryCard,
     values: Mapping[str, float],
@@ -758,6 +878,9 @@ def _run_outputs(
 ) -> Dict[str, float]:
     run = _Run(card, values, table_hits, formula_hits, branch_hits)
     try:
+        broken = _broken_constraints(card, run, table_hits)
+        if broken:
+            raise TheoryConstraintError(broken)
         return {name: run[name] for name in names}
     except RecursionError:
         raise ExprEvalError("formula chain is too deep to evaluate") from None
@@ -781,6 +904,10 @@ def _run_test_cases(card: TheoryCard, errors: List[str]) -> List[Dict[str, objec
             actual = _run_outputs(card, values, sorted(expected), table_hits, formula_hits, branch_hits)
         except ExprError as exc:
             errors.append(f"{label}: cannot evaluate: {exc}")
+            results.append({"name": name, "passed": False, "error": str(exc)})
+            continue
+        except TheoryConstraintError as exc:
+            errors.extend(f"{label}: {e}" for e in exc.errors)
             results.append({"name": name, "passed": False, "error": str(exc)})
             continue
         checks = []
@@ -867,10 +994,18 @@ def check_card_text(text: str, *, expected_id: Optional[str] = None, path: Optio
     compiled = _check_formulas(spec.get("formulas"), variables, spec.get("variables"), tables, errors)
     raw_formulas = spec.get("formulas")
     outputs = _check_outputs(spec.get("outputs"), raw_formulas if isinstance(raw_formulas, dict) else {}, errors)
+    constraints: List[CompiledCondition] = []
+    if "constraints" in spec:
+        raw_variables = spec.get("variables")
+        known = set(raw_variables) if isinstance(raw_variables, dict) else set()
+        known |= set(raw_formulas) if isinstance(raw_formulas, dict) else set()
+        constraints = _check_constraints(spec["constraints"], known, tables, errors)
     if compiled and outputs:
         reached = _reached_formulas(compiled, outputs)
-        for name in sorted(set(compiled) - reached):
-            errors.append(f"formulas.{name}: is not used by any output (dead formula)")
+        # 理由: 制約だけが使う中間式（受圧面積など）は死んだ式ではない。ただし変数は出力に効くものだけを認め、式から抜けた変数を制約で隠させない
+        kept = reached | _reached_formulas(compiled, (ref for c in constraints for ref in c.refs))
+        for name in sorted(set(compiled) - kept):
+            errors.append(f"formulas.{name}: is not used by any output or constraint (dead formula)")
         used = {ref for name in reached for ref in compiled[name].refs}
         for name in sorted(set(variables) - used):
             errors.append(f"variables.{name}: is not used by any output formula (a fixed number may be hiding it)")
@@ -894,6 +1029,8 @@ def check_card_text(text: str, *, expected_id: Optional[str] = None, path: Optio
         sha256=card_sha256(text),
         _compiled=MappingProxyType(compiled),
         _compiled_tables=MappingProxyType(_compile_tables(tables)),
+        constraints=tuple(c.source for c in constraints),
+        _compiled_constraints=tuple(constraints),
     )
     results = _run_test_cases(card, errors)
     if errors:
@@ -1237,6 +1374,7 @@ def _atomic_write_text(target: Path, text: str) -> None:
             fh.write(text)
             fh.flush()
             os.fsync(fh.fileno())
+        os.chmod(str(tmp), REGISTERED_FILE_MODE)
         os.replace(str(tmp), str(target))
     except BaseException:
         try:
@@ -1331,7 +1469,7 @@ def register_card(
         index, invalid = _index_from_checks(others + [CardCheck(target, card, ())])
         _atomic_write_text(target, text)
         index_path = directory / INDEX_FILENAME
-        env_setup.atomic_write_json(index_path, index)
+        _atomic_write_text(index_path, render_index(index))
     return RegisterResult(
         card.id, layer.name, target, existed, index_path, len(index["cards"]),
         tuple(parallel), tuple(str(c.path) for c in invalid),
@@ -1423,6 +1561,54 @@ def _signal_score(text: str, tokens: Sequence[str]) -> Tuple[int, int]:
     return query_score, signal
 
 
+def _is_suspect_char(ch: str) -> bool:
+    if ch in "\t\n\r\f\v":
+        return False
+    code = ord(ch)
+    if any(lo <= code <= hi for lo, hi in TEXT_QUALITY_SUSPECT_RANGES):
+        return True
+    return ch == "\ufffd" or unicodedata.category(ch) in ("Co", "Cn", "Cc")
+
+
+def _text_quality_warning(excerpts: Sequence[Mapping[str, object]], texts: Mapping[int, str]) -> Optional[str]:
+    flagged: List[int] = []
+    samples: List[str] = []
+    for excerpt in excerpts:
+        page = int(excerpt["page"])
+        text = texts[page - 1]
+        suspect = [ch for ch in text if _is_suspect_char(ch)]
+        nonspace = len("".join(text.split()))
+        count = len(suspect)
+        if count < TEXT_QUALITY_MIN_SUSPECT_CHARS:
+            continue
+        if count / max(nonspace, 1) < TEXT_QUALITY_SUSPECT_RATIO and count < TEXT_QUALITY_ABS_SUSPECT_CHARS:
+            continue
+        flagged.append(page)
+        for ch in suspect:
+            sample = f"U+{ord(ch):04X}"
+            if sample not in samples and len(samples) < TEXT_QUALITY_MAX_SAMPLES:
+                samples.append(sample)
+    if not flagged:
+        return None
+    return (
+        f"Pages {flagged} contain characters that usually come from a broken font mapping (custom ToUnicode CMap) "
+        f"or a broken OCR layer ({', '.join(samples)}). Signs such as + - ±, fractions and table values in the "
+        "text may be wrong: read those pages as images and check every number before writing a card."
+    )
+
+
+@contextmanager
+def _quiet_pypdf_log() -> Iterator[None]:
+    logger = logging.getLogger("pypdf")
+    level = logger.level
+    # 理由: 壊れたしおりや非準拠の PDF では pypdf が "Unknown destination" などを標準エラーに出す。目次の頁が空になることで分かるので、抜粋の出力を汚さない
+    logger.setLevel(logging.ERROR)
+    try:
+        yield
+    finally:
+        logger.setLevel(level)
+
+
 def _flatten_outline(reader: object, items: object, depth: int, out: List[Dict[str, object]]) -> None:
     if not isinstance(items, list):
         return
@@ -1504,6 +1690,14 @@ def inspect_source(
         raise TheoryInspectError(
             f"pypdf is not installed for this Python; run library.py with {hint} (set up by monozukuri-next-setup)"
         ) from None
+    with _quiet_pypdf_log():
+        return _inspect_pdf(pypdf, path, query, tokens, pages, max_pages)
+
+
+def _inspect_pdf(
+    pypdf: object, path: Path, query: Optional[str], tokens: Sequence[str], pages: Optional[Sequence[int]],
+    max_pages: int,
+) -> Dict[str, object]:
     # 理由: 壊れた PDF や未対応の暗号で pypdf が出す例外は種類が決まっていない。どれも「この PDF は読めない」として終了コード 1 にする
     try:
         reader = pypdf.PdfReader(str(path), strict=False)
@@ -1578,6 +1772,9 @@ def inspect_source(
         "pages": excerpts,
         "extract_failures": extract_failures,
     }
+    quality = _text_quality_warning(excerpts, texts) if text_layer else None
+    if quality is not None:
+        report["text_quality_warning"] = quality
     if not text_layer:
         report["image_count"] = sum(_count_images(reader.pages[i]) for i in scanned)
         found = "The selected pages have" if pages else "This looks like a scanned PDF:"

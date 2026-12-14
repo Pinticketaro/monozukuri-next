@@ -39,8 +39,10 @@ VALID_UNITS: FrozenSet[str] = frozenset(
         "deg", "rad", "s", "Hz", "rpm", "rad_per_s",
         "mm_per_s", "mm_per_s2",
         "g", "kg", "g_per_cm3", "kg_per_m3", "kg_mm2",
-        "N", "N_mm", "N_m", "N_per_mm", "MPa",
-        "C", "1_per_K", "W", "V", "A", "pct", "ratio", "count",
+        "N", "N_mm", "N_m", "N_per_mm", "Pa", "kPa", "MPa",
+        "L_per_min", "mm3_per_s", "m3_per_h",
+        "C", "K", "1_per_K", "W", "K_per_W", "W_per_m_K", "W_per_m2_K",
+        "V", "A", "pct", "ratio", "count",
     }
 )
 
