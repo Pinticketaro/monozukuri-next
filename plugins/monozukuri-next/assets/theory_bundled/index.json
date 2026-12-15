@@ -33,6 +33,39 @@
       "sha256": "f0261177521475ed6ff876851c2c7b1be323c113fcbe5a72c290b8e79c483ffb"
     },
     {
+      "id": "jis_b0401_h7_hole_basis_fits",
+      "domain": "tolerances_dfa",
+      "title": "JIS B 0401-2 hole-basis fits of an H7 hole with g6, h6, js6, k6, m6, n6 and p6 shafts up to 120 mm",
+      "topics": [
+        "jis_b0401",
+        "iso_286",
+        "hole_basis_fit",
+        "h7",
+        "limit_deviation",
+        "clearance",
+        "interference"
+      ],
+      "processes": [
+        "cnc_mill",
+        "cnc_turn"
+      ],
+      "source": "MISUMI Technical Data, Dimensional tolerances of common fits (excerpt of JIS B 0401-2:1998), p. 1-2496, Table of shaft limit deviations (g6, h6, js6, k6, m6, n6, p6) and Table of hole limit deviations (H7), size ranges up to 120 mm",
+      "provenance": "standard",
+      "units": "SI-mm",
+      "inputs": [
+        "basic_size",
+        "shaft_class"
+      ],
+      "outputs": [
+        "hole_upper_deviation",
+        "max_clearance",
+        "min_clearance",
+        "shaft_lower_deviation",
+        "shaft_upper_deviation"
+      ],
+      "sha256": "3009e955a0b78c1d410a98ee4364842e3799048ab2e161d5603299d07c4cf177"
+    },
+    {
       "id": "sheet_metal_bend_allowance",
       "domain": "manufacturing_dfm",
       "title": "Sheet metal bend allowance, setback and flat length with a K-factor",

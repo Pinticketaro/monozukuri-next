@@ -1687,7 +1687,7 @@ class LibraryStoreTests(unittest.TestCase):
 
 PLUGIN_ROOT = REPO_ROOT / "plugins" / "monozukuri-next"
 BUNDLED_THEORY_DIR = PLUGIN_ROOT / "assets" / "theory_bundled"
-BUNDLED_CARD_IDS = ("beam_cantilever_rect", "sheet_metal_bend_allowance")
+BUNDLED_CARD_IDS = ("beam_cantilever_rect", "jis_b0401_h7_hole_basis_fits", "sheet_metal_bend_allowance")
 MNX_CORE_DIR = PLUGIN_PYTHON_DIR / "mnx_core"
 NEW_CORE_MODULES = ("safe_expr.py", "params_dag.py", "library_store.py", "theory.py")
 LEVER_INPUTS = '{"force": 10, "arm": 20}'
@@ -2012,6 +2012,54 @@ class TheoryCardTests(unittest.TestCase):
         self.assertAlmostEqual(out.outputs["bend_allowance"], 5 * math.pi, places=9)
         self.assertAlmostEqual(out.outputs["outside_setback"], 12.0, places=9)
         self.assertAlmostEqual(out.outputs["flat_length"], 80 - (24 - 5 * math.pi), places=9)
+
+        fits = theory.resolve_card(self._layers(), "jis_b0401_h7_hole_basis_fits").card
+        hole_upper = []
+        for size in (2.0, 5.0, 8.0, 15.0, 25.0, 40.0, 65.0, 100.0):
+            rows = {code: theory.evaluate_card(fits, {"basic_size": size, "shaft_class": code}).outputs
+                    for code in range(1, 8)}
+            it6 = rows[2]["shaft_upper_deviation"] - rows[2]["shaft_lower_deviation"]
+            for code, row in rows.items():
+                width = row["shaft_upper_deviation"] - row["shaft_lower_deviation"]
+                self.assertAlmostEqual(width, it6, places=9, msg=f"IT6 width, class {code} at {size} mm")
+                self.assertAlmostEqual(row["max_clearance"] - row["min_clearance"],
+                                       row["hole_upper_deviation"] + it6, places=9)
+            self.assertAlmostEqual(rows[3]["shaft_upper_deviation"], -rows[3]["shaft_lower_deviation"], places=9)
+            self.assertLess(rows[1]["shaft_upper_deviation"], 0.0)
+            lowers = [rows[code]["shaft_lower_deviation"] for code in (4, 5, 6, 7)]
+            self.assertEqual(lowers, sorted(set(lowers)), f"k6 < m6 < n6 < p6 at {size} mm")
+            hole_upper.append(rows[1]["hole_upper_deviation"])
+        self.assertEqual(hole_upper, sorted(set(hole_upper)))
+        with self.assertRaises(theory.TheoryInputError):
+            theory.evaluate_card(fits, {"basic_size": 20.0, "shaft_class": 2.5})
+
+    def test_review_repro_jis_fits_full_table_and_size_limits(self) -> None:
+        fits = theory.resolve_card(self._layers(), "jis_b0401_h7_hole_basis_fits").card
+        # 理由: ISO 286-2 の H7 と g6〜p6（120 mm まで、単位 um）。カードの数表とは別に起こした値で、全 8 区分 x 7 種を固定する
+        h7 = (10, 12, 15, 18, 21, 25, 30, 35)
+        shafts = {
+            1: ((-2, -8), (-4, -12), (-5, -14), (-6, -17), (-7, -20), (-9, -25), (-10, -29), (-12, -34)),
+            2: ((0, -6), (0, -8), (0, -9), (0, -11), (0, -13), (0, -16), (0, -19), (0, -22)),
+            3: ((3, -3), (4, -4), (4.5, -4.5), (5.5, -5.5), (6.5, -6.5), (8, -8), (9.5, -9.5), (11, -11)),
+            4: ((6, 0), (9, 1), (10, 1), (12, 1), (15, 2), (18, 2), (21, 2), (25, 3)),
+            5: ((8, 2), (12, 4), (15, 6), (18, 7), (21, 8), (25, 9), (30, 11), (35, 13)),
+            6: ((10, 4), (16, 8), (19, 10), (23, 12), (28, 15), (33, 17), (39, 20), (45, 23)),
+            7: ((12, 6), (20, 12), (24, 15), (29, 18), (35, 22), (42, 26), (51, 32), (59, 37)),
+        }
+        sizes = (2.0, 5.0, 8.0, 15.0, 25.0, 40.0, 65.0, 100.0)
+        for band, size in enumerate(sizes):
+            for code, rows in shafts.items():
+                out = theory.evaluate_card(fits, {"basic_size": size, "shaft_class": code}).outputs
+                upper, lower = rows[band]
+                self.assertAlmostEqual(out["hole_upper_deviation"], h7[band] / 1000.0, places=9)
+                self.assertAlmostEqual(out["shaft_upper_deviation"], upper / 1000.0, places=9, msg=f"{code} {size}")
+                self.assertAlmostEqual(out["shaft_lower_deviation"], lower / 1000.0, places=9, msg=f"{code} {size}")
+        small = theory.evaluate_card(fits, {"basic_size": 0.3, "shaft_class": 1}).outputs
+        self.assertAlmostEqual(small["shaft_lower_deviation"], -0.008, places=9)
+        with self.assertRaises(theory.TheoryConstraintError):
+            theory.evaluate_card(fits, {"basic_size": 150.0, "shaft_class": 1}, allow_out_of_bounds=True)
+        with self.assertRaises(theory.TheoryConstraintError):
+            theory.evaluate_card(fits, {"basic_size": 0.0, "shaft_class": 1}, allow_out_of_bounds=True)
 
     def test_tc21_validate_blocks_loose_tolerance_unrun_tables_and_dead_formulas(self) -> None:
         case = _theory_spec()["test_cases"][0]
