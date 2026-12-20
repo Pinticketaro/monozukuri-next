@@ -150,3 +150,19 @@ While `mnx_synth` handles tightly coupled multi-parameter solvers (e.g., 6-DOF r
   ]
 }
 ```
+
+### 4.1 How `monozukuri-next-audit` reads this file
+
+`run_audit.py` on a native project builds its audit context from `project.json`, `params/vNN.json` and this file. It reads only these keys; the rest (`flows.energy`, `datums.dfc`, notes) is design record and is not checked:
+- `tier` (when absent, `tier` of `project.json`), `flows.material` (the payload: `payload` of `"none"`, `"null"`, `"n/a"` or `"-"` means no named payload), `flows.signal_and_io.homing`, `flows.signal_and_io.external_interfaces`, `datums.root` (the `K4` datum and the main component of `K9-graph`) and `joints_and_drives`.
+- `parts`, `overlap_ok`, `actuators`, `keepouts`, `fasteners`, `assembly_sequence` and `kcs`, in the same shape as the keys of `audit_manifest.json` (`../../monozukuri-next-audit/SKILL.md`).
+
+Shorthands that only this file accepts:
+- `external_interfaces`: `dir`, `plug_w`, `plug_h` and `tongue_depth` stand for `direction`, `plug_w_mm`, `plug_h_mm` and `tongue_depth_mm` (giving both names is an error). `kind` defaults to `"unspecified"`.
+- `joints_and_drives`: `id` defaults to `joint_01`, `joint_02`, ... in list order. `center_yz`, `center_xz` or `center_xy` (2 numbers) set those two coordinates of `origin_mm` and leave the third at `0`; give at most one of them, and not with `origin_mm`. An `axis` of `"x"`, `"y"` or `"z"` is accepted.
+- `requires_service_cover` is not written here. Without `parts`, it is true when `assembly_sequence` names 2 or more parts other than fastener parts; with `parts`, it is true when 2 or more parts are neither reference nor fastener parts.
+- `clr_fit` and the build envelope come from `fab` of `params/vNN.json`.
+
+Some checks look at whether a key is present at all: an absent `joints_and_drives` makes `K9-rot` and `K10-sweep` `unverified` (`joints_and_drives: []` declares that there are none; for `K9-rot`, only when no rotary actuator is listed), and an absent `assembly_sequence` with 2 or more parts makes `K5` a blocker (`sequence_missing`). `K3` stays `unverified` until `fasteners` lists at least one fastener.
+
+Not expressible in this file (always the default in a native audit): `resting_plane_z` (unset, so `K3-protrusion` is `unverified` (`resting_plane_not_declared`) for every fastener with a `fastener_part` or `head_z_min_mm`; a fastener with neither is not measured and gives no finding), `has_feet` (`false`), an explicit `requires_service_cover`, and `fab_overrides.contact_tol_mm` (`0.15`) / `sweep_clearance_min_mm` (`2.5`). To audit with those values, audit the exported STEP with an `audit_manifest.json` instead.

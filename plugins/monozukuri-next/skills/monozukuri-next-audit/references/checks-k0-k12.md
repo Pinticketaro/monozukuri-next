@@ -49,7 +49,7 @@ All check scripts are **deterministic, fact-only measurement engines**: they com
   4. Hole-to-edge distance on acrylic/sheet plates (`blocker` if $< 1.5 d_{\text{hole}}$ on brittle acrylic).
 
 ### `K4` — Unconstrained Translational Play (Rattle Check)
-- **Input**: Parts held by enclosure capture rather than rigid fasteners/adhesives.
+- **Input**: Parts held by enclosure capture rather than rigid fasteners/adhesives. A part in a fastener group of 2 or more parts (`target_part` + `through_parts`), the child or a `moving_parts` entry of any joint (including `kind: "rigid"`), and the datum part are skipped.
 - **Algorithm**: Binary-search translate part along $+X, -X, +Y, -Y, +Z, -Z$ in `[0, 20.0 mm]` until `K1` collision $> 0$.
 - **Thresholds**: Free play $> 1.0\text{ mm}$ on functional alignment parts (PCBs, optical windows, sensors) → **`blocker`**; on loose trays/covers → **`advisory`**.
 
