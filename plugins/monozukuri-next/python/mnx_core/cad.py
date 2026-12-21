@@ -1603,8 +1603,9 @@ def fastener_pair(
                 )
         else:
             hole_depth_out = engagement_mm + max(1.0, 0.5 * d_nom)
-        # 理由: 118 度標準ドリル先端円錐（半頂角 59 度）を止まり穴先端に付加する
-        cone_h = (d_tap / 2.0) / math.tan(math.radians(59.0))
+        # 理由: 118 度標準ドリル先端円錐（半頂角 59 度）で頂点半径 0.0 を使うと OCCT 特異点により K8-mesh のテッセレーションが非水密になるため、実ドリルのチゼルエッジ相当の極小先端半径を与える
+        tip_r = min(0.05, d_tap * 0.05)
+        cone_h = (d_tap / 2.0 - tip_r) / math.tan(math.radians(59.0))
         tap_cyl = b3d.Cylinder(
             radius=d_tap / 2.0,
             height=hole_depth_out + BOOLEAN_OVERCUT_MM,
@@ -1612,7 +1613,7 @@ def fastener_pair(
         ).moved(b3d.Pos(0.0, 0.0, t_through - BOOLEAN_OVERCUT_MM))
         tip_cone = b3d.Cone(
             bottom_radius=d_tap / 2.0,
-            top_radius=0.0,
+            top_radius=tip_r,
             height=cone_h,
             align=(b3d.Align.CENTER, b3d.Align.CENTER, b3d.Align.MIN),
         ).moved(b3d.Pos(0.0, 0.0, t_through + hole_depth_out))

@@ -14,7 +14,7 @@ from build123d import *
 from mnx_cad import (
     PartEntry, Keepout, catalog_part, extrusion_frame, gt2_pulley,
     fastener_pair, shaft_hub_pair, bearing_seat_pair, io_cutout_pair,
-    tab_slot_pair, lip_groove_pair, sheet_metal_part,
+    tab_slot_pair, lip_groove_pair,
 )
 
 def build_project(prm) -> dict:
@@ -78,64 +78,69 @@ To prevent alignment drift between mating parts, never cut a hole on Part A and 
 
 ### 3-1. `fastener_pair`
 ```python
-part_through, part_target, hw_solid, tool_keepout = fastener_pair(
+res = fastener_pair(
     part_through=side_left,
     part_target=motor_bracket,
     loc=Location((-58.0, y, z), (0, 90, 0)),
     size="M3",
     length=10.0,
     head="socket",            # "socket" (ISO 4762) | "pan" | "countersunk" | "hex"
-    recess="counterbore",     # "none" | "counterbore" | "countersink"
-    target_kind="insert",     # "insert" | "tapped" | "nut_trap" | "clearance_nut"
-    fab=P,                    # Supplies screw_clear, insert_hole, insert_len
+    recess="counterbore",     # "none" | "counterbore" | "bridge_counterbore" | "countersink"
+    target_kind="insert",     # "insert" | "tapped" | "nut_trap" | "through_nut"
+    fab=P,                    # Supplies hole_xy_comp, insert_hole_<size>, insert_len_<size>
 )
+# Returns FastenerPairResult(part_through, part_target, hw_solid, tool_keepout, hole_callouts, fastener_meta)
 ```
-- Automatically prevents bottoming out (`K3`), checks edge distance (`>= 1.5 * d` on acrylic), checks $Z < 0$ base protrusion, and emits a driver/wrench access cylinder (`tool_keepout`).
-- **CNC / Sheet-Metal Tap Drill & Callout Generation**: When `target_kind="tapped"` on CNC or sheet-metal parts, cut the B-rep solid at the exact **JIS tap pilot drill diameter** (e.g., `2.5 mm` for M3, `3.3 mm` for M4) rather than nominal thread diameter so automatic supplier recognition (e.g., MISUMI meviy) succeeds, and auto-record `(hole_id, thread, depth_mm, position_mm)` into `hole_callouts` metadata for the tolerance `PDF` and review guide.
+- Automatically prevents bottoming out (`K3`), checks recess wall thickness, checks $Z < 0$ base protrusion, and emits an outward driver/wrench access cylinder (`res.tool_keepout`) plus `K3` metadata (`res.fastener_meta`).
+- **CNC / Sheet-Metal Tap Drill & Callout Generation**: When `target_kind="tapped"` on CNC or sheet-metal parts, cut the B-rep solid at the exact **JIS tap pilot drill diameter** (e.g., `2.5 mm` for M3, `3.3 mm` for M4) rather than nominal thread diameter so automatic supplier recognition (e.g., MISUMI meviy) succeeds, and auto-record `HoleCallout` entries in `res.hole_callouts` for `hole_callouts.json` and tolerance `PDF` sheets.
 
 ### 3-2. `shaft_hub_pair`
 ```python
-hub_part = shaft_hub_pair(
+hub_part, drive_joint, hole_callouts = shaft_hub_pair(
     hub_part=rotor_left,
     axis=skel.shaft_axis,
     hub_span=(-31.0, -19.0),
     shaft_d=5.0,
-    drive="double_d",         # "double_d" | "single_d" | "keyway" | "set_screw_flat" | "cross_pin"
+    drive="double_d",         # "double_d" | "single_d" | "keyway" | "set_screw_flat" | "cross_pin" | "spline"
     flat_across=3.0,          # 28BYJ-48 standard: phi 5mm shaft, 3.0mm across double-D flats
     fit_clr=P.clr_fit,
 )
+# Returns Tuple[Any, JointEntry, Tuple[HoleCallout, ...]]
 ```
-- Cuts an exact double-D (or keyed/set-screw) bore oriented to match the shaft's rotation angle, guaranteeing `K9-rot` passes on the first build.
+- Cuts an exact double-D (or single-D / keyway / set-screw / cross-pin / spline) bore oriented to match the shaft's rotation angle and emits a `driven_rigid` `JointEntry` (and tap `HoleCallout` for `set_screw_flat`), guaranteeing `K9-rot` passes on the first build. Bare round bores (`drive="none"` / `"round"`) and clearance-swallowed flats are rejected at generation time.
 
 ### 3-3. `bearing_seat_pair`
 ```python
-housing_part, shaft_part, brg_solid = bearing_seat_pair(
+res = bearing_seat_pair(
     housing_part=bearing_holder,
     shaft_part=rotor_right,
     axis=skel.shaft_axis,
-    x_pos=32.0,
-    designation="608ZZ",      # ID=8, OD=22, W=7
+    pos_along_axis=32.0,
+    designation="608zz",      # ID=8, OD=22, W=7
     role="non_locating",      # "locating" (captured) | "non_locating" (axial float)
     fab=P,
 )
+# Returns BearingSeatResult(housing_part, shaft_part, brg_solid, joint_entry, hole_callouts)
 ```
-- Automatically adds inner-ring vs. outer-ring step reliefs (`shoulder_od` / `bore_relief_id`) so the stationary housing never rubs the rotating inner ring (and vice versa).
-- For CNC housings, records `H7` / `g6` fit specifications and bore location into `hole_callouts` metadata so supplier ordering and tolerance `PDF` sheets specify exact bearing fits without ambiguity.
+- Automatically adds inner-ring vs. outer-ring step reliefs (`inner_shoulder_od_mm` / `outer_shoulder_id_mm`) so the stationary housing never rubs the rotating inner ring (and vice versa).
+- For CNC housings, records `H7` / `g6` fit specifications and bore location into `res.hole_callouts` so supplier ordering and tolerance `PDF` sheets specify exact bearing fits without ambiguity.
 
 ### 3-4. `io_cutout_pair`
 ```python
-rear_plate, plug_keepout = io_cutout_pair(
+res = io_cutout_pair(
     panel_part=rear_plate,
-    port_face_loc=pcb_usb_face_loc,   # Exact Location of receptacle mouth on PCB
+    port_face_loc=pcb_usb_face_loc,   # Exact Location of receptacle mouth on PCB (+Z outward, +Y up)
     port_kind="usb_c",                # Overmold keepout 12.4 x 6.6 mm + tongue insertion depth
     panel_clr=0.8,
 )
+# Returns IoCutoutResult(panel_part, plug_keepout, measured_wall_recess_mm, reach_ok, interface_meta)
 ```
-- Cuts the panel opening directly from the projected connector axis and verifies that the receptacle face is close enough to the outer surface of `rear_plate` for the cable plug shoulder to seat fully (`K2-io`).
+- Cuts the panel opening directly from the projected connector axis, verifies that the receptacle face is close enough to the outer surface of `rear_plate` for the cable plug shoulder to seat fully (`K2-io`), and returns `res.plug_keepout` (`stepped_prism`) and `res.interface_meta` (`K0` external interface).
 
 ### 3-5. `tab_slot_pair` & 2D Kerf Compensation
-- Model 3D plates at **real measured thickness** (`P.t_sheet`) and nominal geometry in 3D `STEP`.
-- When exporting `mfg/cut2d/*.svg` and `*.dxf`, `export_cut2d()` projects planar faces, applies `slot_fit` adjustment to mating slots, offsets outer contours outward by $+k/2$ and inner holes inward by $-k/2$ (when `kerf_mode="precompensated"`, or leaves `0` with explicit note when `kerf_mode="slicer_lightburn"` — never both!), and separates `CUT_INNER`, `CUT_OUTER`, and `ENGRAVE` by layer/color.
+- Model 3D plates at **real measured thickness** (`P.t_sheet`) and nominal geometry in 3D `STEP`, applying `slot_fit_mm` directly inside `tab_slot_pair` (plus `cnc_2d` dogbone reliefs and `acrylic` corner fillets).
+- `FlatPatternEntry.slot_fit_mm` is **metadata-only** (recording the fit already applied to the geometry); 2D exporters never re-offset `slot_fit_mm` to prevent double compensation.
+- When exporting `mfg/cut2d/*.svg` (`export_free_formats`) or `mfg/cut2d/*.dxf` (`export_pro_formats`), apply outer $+k/2$ and inner $-k/2$ kerf compensation only when `kerf_mode="precompensated"` (or leave `0` when `kerf_mode="slicer_lightburn"` — never both!), reject collapsed or escaping holes, block `laser_safe=False` materials, and separate `CUT_OUTER`, `CUT_INNER`, and `ENGRAVE` by layer/color.
 
 ### 3-6. Sheet Metal Modeling & Unfolding (`sheet_metal_part`)
 - Construct bent brackets from constant-thickness `t` planar flanges joined by cylindrical bends of inner radius $R_i \ge R_{i,\min}(t, \text{material}, \text{supplier})$.

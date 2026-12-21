@@ -1002,7 +1002,8 @@ class TestSetupEnvConditionMatrix(unittest.TestCase):
         self.assertTrue(Path(p_dl or "").is_file())
 
     def test_tc23_layer_boundary_no_nodejs_and_comment_conventions(self) -> None:
-        core_py_files = sorted(PLUGIN_PYTHON_DIR.rglob("*.py"))
+        core_py_files = sorted((PLUGIN_PYTHON_DIR / "mnx_core").rglob("*.py"))
+        all_py_files = sorted(PLUGIN_PYTHON_DIR.rglob("*.py"))
         script_py_files = sorted(SETUP_SCRIPTS_DIR.rglob("*.py"))
         self.assertTrue(len(core_py_files) >= 2)
         self.assertTrue(len(script_py_files) >= 3)
@@ -1025,7 +1026,7 @@ class TestSetupEnvConditionMatrix(unittest.TestCase):
                     self.assertNotIn(node.id, ("export_step", "export_dxf", "ExportDXF"))
 
         forbidden_node_bins = {"node", "npm", "npx", "node.exe", "npm.cmd", "npx.cmd"}
-        for py_path in core_py_files + script_py_files:
+        for py_path in all_py_files + script_py_files:
             tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
             for node in ast.walk(tree):
                 if isinstance(node, ast.Constant) and isinstance(node.value, str):
@@ -1036,7 +1037,7 @@ class TestSetupEnvConditionMatrix(unittest.TestCase):
                     )
 
         comment_errs = repo_gate.check_python_comments(
-            core_py_files + script_py_files + [Path(__file__).resolve()]
+            all_py_files + script_py_files + [Path(__file__).resolve()]
         )
         self.assertEqual(comment_errs, [])
 

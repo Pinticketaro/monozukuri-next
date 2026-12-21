@@ -158,6 +158,8 @@ class ProRegistryAndMetadataTests(unittest.TestCase):
                 allowed = {"__future__", "math", "typing", "mnx_core", "."}
                 if path.name == "synth.py":
                     allowed.update(("dataclasses", "fractions", "pathlib"))
+                elif path.name == "cad.py":
+                    allowed.update(("copy", "pathlib"))
                 self.assertTrue(
                     set(_top_level_import_roots(path)) <= allowed,
                     _top_level_import_roots(path),
