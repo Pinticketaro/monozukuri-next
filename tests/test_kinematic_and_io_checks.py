@@ -155,8 +155,11 @@ class ProRegistryAndMetadataTests(unittest.TestCase):
                     self.assertFalse(any(n.split(".")[0] == "mnx_pro" for n in names))
         for path in sorted(MNX_PRO_DIR.glob("*.py")):
             with self.subTest(file=path.name):
+                allowed = {"__future__", "math", "typing", "mnx_core", "."}
+                if path.name == "synth.py":
+                    allowed.update(("dataclasses", "fractions", "pathlib"))
                 self.assertTrue(
-                    set(_top_level_import_roots(path)) <= {"__future__", "math", "typing", "mnx_core", "."},
+                    set(_top_level_import_roots(path)) <= allowed,
                     _top_level_import_roots(path),
                 )
         probe = (

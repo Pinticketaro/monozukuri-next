@@ -72,15 +72,47 @@ Every rigid body in 3D has **6 Degrees of Freedom**: $(T_x, T_y, T_z, R_x, R_y, 
 
 ## 3. Deterministic Engineering Synthesis Tools (`mnx_synth` / `scripts/synthesize.py`)
 
-To guarantee Correct-by-Construction mechanics instead of guessing numbers and fixing them after `K0`–`K12` fails, invoke the five pre-CAD engineering solvers before authoring `params/v01.json` and `model.py`:
+Run the applicable pre-CAD calculations before writing `model.py`. Record assumptions and verify them against the selected hardware.
 
 | Subcommand / Function | Upstream Layer | Mechanical Theory Solved | Prevented Failure Modes |
 |---|---|---|---|
-| `drive` (`size_drive`) | L1 | Computes rotational inertia, gravity/friction load torque, and selects catalog actuators + reduction ratios meeting safety factor $\ge 2.5\text{–}3.0$ | Stepper stalling, servo sagging, undersized drive torque |
-| `mechanism` (`solve_mechanism`) | L2 | Computes exact shaft center distance $C$ and tensioner stroke matching commercial closed-loop GT2 belt tooth counts ($Z_1, Z_2, N_{\text{belt}}$), plus 2:1 linear/rotary bearing span limits | Non-existent belt lengths, linear racking/binding |
+| `drive` (`size_drive`) | L1 | Computes rotational inertia, gravity/friction load torque, and selects catalog actuators + reduction ratios meeting the required safety factor (default 2.5) | Stepper stalling, servo sagging, undersized drive torque |
+| `mechanism` (`solve_mechanism`) | L2 | Computes exact shaft center distance $C$ matching commercial closed-loop GT2 belt tooth counts ($Z_1, Z_2, N_{\text{belt}}$), plus 2:1 linear/rotary bearing span limits | Non-existent belt lengths, linear racking/binding |
 | `tolerance` (`solve_tolerance_and_dof`) | L2 / L4 | Checks 6-DOF liaison rank (under/over-constraint) and derives worst-case spacer/clearance `expr` formulas from `measured`, `supplier`, and `standard` tolerances | Rattling PCBs, overconstrained acrylic/bearings, stacked-up lid gaps |
 | `fastener_beam` (`size_fastener_and_beam`) | L4 / L5 | Selects real JIS standard screw lengths (`M3x8, 10, 12...`), JIS tap drills, and counterbores from stack thickness; computes cantilever beam stress $\sigma = M/Z$ & deflection $\delta$ (with FDM Z-anisotropy) for bracket/snap-hook thickness | Non-standard screw lengths, snapping hooks, flexing motor brackets |
 | `shop_limits` (`resolve_shop_limits`) | L5 | Resolves supplier-specific K-factor, min inner bend radius, min flange, punch-safe max flange height ratio, and min CNC internal corner radius into `params` root nodes | Post-modeling shop DFM rejection on meviy / JLCCNC / SendCutSend |
+
+### 3.1 Synthesis requests and results
+
+```text
+<python> scripts/synthesize.py <tolerance|fastener_beam|drive|mechanism|shop_limits|bundle>
+    (--input <file-or-> | --request '<JSON>') [--tier auto|free|pro]
+    [--params <params/vNN.json> [--apply-params <proposed/vNN.json>]]
+    [--out <report.json>] [--lang en|ja] [--json]
+```
+
+Pass one object to a single tool. For a bundle use tool names as keys. For example, save this as `request.json` and run `<python> scripts/synthesize.py bundle --input request.json --tier pro --json`.
+
+```json
+{
+  "shop_limits": {"process": "fdm", "material": "petg", "nozzle_d_mm": 0.4},
+  "tolerance": {"dof": {"root": "body", "parts": {"body": {"material_category": "thermoplastic"}}, "expected_dof": 0, "liaisons": []}},
+  "fastener_beam": {"fasteners": [{"id": "lid", "thread": "M3", "target_kind": "insert", "through_parts_mm": [2.8]}]},
+  "mechanism": {"belt": {"z1": 20, "z2": 20, "target_center_mm": 80}},
+  "drive": {"mode": "rotary", "loads": [{"kind": "solid_cylinder", "mass_kg": 0.1, "radius_mm": 25}], "target_rpm": 1, "accel_time_s": 0.5, "friction_torque_n_mm": 1}
+}
+```
+
+Use `--input -` for UTF-8 stdin or `<python> scripts/synthesize.py shop_limits --request '{"process":"sheet_metal","material":"a5052_h32","supplier":"meviy","thickness_mm":2}' --json`. The bundle evaluates sections in the order shown. Successful patches feed later sections, including `depends_params` in fasteners. Keep output paths distinct. Only `--apply-params` writes a merged parameter file after validation, evaluation and K7 checks. Reapplying the same patch replaces matching stack IDs. Both `--out` and `--json` give the full report. Without `--json`, stdout gives a summary.
+
+- `auto` uses the bundled Pro module if present. Free runs evaluate `tolerance` and `fastener_beam`. A Free bundle marks requested Pro tools unverified. A standalone Pro tool requires Pro. Exit 0 means no blockers, 3 means blockers (report still written), 1 means input, tier or file error, 2 means incorrect CLI arguments.
+- Rotary loads use `mass_kg`, optional `offset_mm`, and one shape: `solid_cylinder` (radius_mm), `hollow_cylinder` (outer_radius_mm, inner_radius_mm), `rect_plate_center` (a_mm, b_mm), `point_mass`, or `explicit_inertia` (inertia_kg_mm2, mass optional without offset). Specify eccentric gravity separately with `eccentric_mass_kg`, `cg_radius_mm`, `tilt_deg`. Friction and external torque default to zero. Omit `travel_deg` for continuous rotation.
+- For `linear_belt` or `linear_leadscrew` supply `moving_mass_kg`, `incline_deg`, `guide_friction_coeff`, `drag_force_n`, `external_force_n`, `linear_speed_mm_per_s`, `accel_time_s`. Belt drives take `pulley_teeth`, pitch (default `pitch_mm=2`), optional `pulley_inertia_kg_mm2` and `stroke_mm`. Screws take `lead_mm`, `screw_efficiency` and optional `screw_inertia_kg_mm2`. They require continuous rotation.
+- `ratios` defaults to [1] (motor speed / load speed), `efficiency` to 1. Specify transmission losses for geared drives. A `required_safety_factor` below 2.5 requires a nonempty `waiver_reason`, with 1.5 the absolute minimum. A null holding factor denotes zero gravity load.
+- `candidates` defaults in order to `servo_sg90_4v8`, `servo_mg90s_4v8`, `stepper_28byj48_5v`, `stepper_nema17_40mm`, `stepper_nema17_48mm`. Use a custom object with `id`, `kind` (stepper or servo), `rated_torque_n_mm` (minimum available across the operating range), `holding_torque_n_mm`, `max_rpm`, `rotor_inertia_kg_mm2` (required for steppers) and optional `max_travel_deg`. Use the same shaft for all ratings.
+- Built-in motors are **initial estimates**. Check torque curves, duty cycle and actual inertia before use. For the [28BYJ-48](https://www.tme.eu/Document/0c77683e3b13ecf365460a5c70431942/28BYJ_datasheet.pdf) the reference point is 120 Hz at 4096 steps/rev. Rotor inertia is an assumed 5 g disk of radius 5 mm reflected through 64:1 to the output. For the [40 mm](https://motionking.com/download/HB_Stepper_Motor_E.pdf) and [48 mm](https://files.omc-stepperonline.com/17HS19-2004D-E1K.pdf) NEMA 17 examples, screen at half the holding torque up to one revolution per second. This reserves half for unknown speed losses. For [SG90](https://towerpro.com.tw/product/sg90-analog/) and [MG90S](https://towerpro.com.tw/product/mg90s-3/) at 4.8 V, assume a linear drop to zero at no-load speed, capped at half stall torque, and neglect internal inertia.
+- For belts set optional `min_center_mm`, `max_center_mm` and `available_belt_teeth` (required for non-2 mm pitch). For `bearing_spans` supply a list of objects with unique `id`, optional `current_span_mm`, and either `kind="linear_2to1"` with `force_distance_mm` or `kind="rotary_overhang"` with `overhang_mm`, `shaft_d_mm` and optional `radial_load_n`, `bearing_c0r_n`, `radial_clearance_mm`, `max_tip_runout_mm`.
+- Shop inputs use `process`, `material`, optional `supplier`, `machine` and `param_prefix`. Use `thickness_mm` for sheet metal, laser and CNC routing. Supply `bend_angle_deg` for non-90° bends and `max_pocket_depth_mm`, `corner_r_mm` for milling. Library records take precedence by status and then material, machine, supplier. Check each fab item's source. Supplier tables cover only listed gauges and features. Remaining values use the starting points in `dfm-rules.md`. Confirm stock, tooling and local material restrictions separately. A ventilation flag never grants permission to laser a material.
 
 ### 3.2 Modular Executable Theory Cards (`mnx_core.theory` / `scripts/library.py theory`)
 

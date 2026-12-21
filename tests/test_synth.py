@@ -4,7 +4,10 @@ from __future__ import annotations
 import copy
 import json
 import math
+import os
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from types import MappingProxyType
@@ -22,6 +25,8 @@ if str(PLUGIN_PYTHON_DIR) not in sys.path:
 from mnx_core import synth, theory
 from mnx_core.params_dag import CheckFinding, check_k7, evaluate_params, validate_params_doc
 from mnx_core.synth import SynthValidationError
+from mnx_pro import register_pro_synth_solvers
+from mnx_pro.synth import resolve_shop_limits, size_drive, solve_mechanism
 
 
 def _param(value: float, tol: Optional[float] = None, *, label: str = "Dimension", status: str = "standard",
@@ -1122,6 +1127,369 @@ class TestReviewRepro(unittest.TestCase):
                      spec["nut"]["m"], spec["washer"]["t"], spec["tool_keepout_od_mm"], spec["standard_lengths_mm"],
                      spec["insert"]["pilot_d"], spec["insert"]["len"], spec["insert"]["min_wall"]),
                 )
+
+
+ROTARY = dict(mode="rotary", loads=[dict(kind="explicit_inertia", inertia_kg_mm2=100)],
+              target_rpm=1, accel_time_s=1, friction_torque_n_mm=1)
+BELT = dict(z1=16, z2=60, target_center_mm=100)
+SHEET = dict(process="sheet_metal", supplier="meviy", material="a5052_h32", thickness_mm=2)
+
+
+class TestProSynthesis(unittest.TestCase):
+    def setUp(self):
+        previous = synth._SYNTH_REGISTRY.copy()
+        self.addCleanup(synth._SYNTH_REGISTRY.update, previous)
+        self.addCleanup(synth._SYNTH_REGISTRY.clear)
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name)
+
+    def test_tc13_loads_and_selection(self):
+        report = size_drive(dict(ROTARY, loads=[dict(kind="explicit_inertia", inertia_kg_mm2=1e6)],
+                                 target_rpm=60 / math.tau))
+        drive = report["pro_results"]["drive"]
+        self.assertAlmostEqual(drive["load"]["accel_torque_n_mm"], 1000, delta=1e-12)
+        self.assertEqual(_ids(report), ["SYNTH_DRIVE-UNDERSIZED"])
+        loads = [dict(kind="solid_cylinder", mass_kg=2, radius_mm=3, offset_mm=1),
+                 dict(kind="hollow_cylinder", mass_kg=2, inner_radius_mm=1, outer_radius_mm=2),
+                 dict(kind="rect_plate_center", mass_kg=12, a_mm=1, b_mm=2),
+                 dict(kind="point_mass", mass_kg=1, offset_mm=2)]
+        request = dict(ROTARY, loads=loads, friction_torque_n_mm=20)
+        drive = size_drive(request)["pro_results"]["drive"]
+        self.assertEqual(drive["load"]["inertia_kg_mm2"], 25)
+        self.assertEqual(drive["selected"]["id"], "stepper_nema17_40mm")
+        self.assertTrue(drive["selected"]["homing_required"])
+        self.assertEqual(drive["rejected"][2]["reasons"], ["torque"])
+        drive = size_drive(dict(request, travel_deg=90, ratios=[3, 1.25, 0.75, 1]))["pro_results"]["drive"]
+        self.assertEqual(drive["selected"]["id"], "servo_sg90_4v8")
+        self.assertEqual([m["ratio"] for m in drive["accepted"][:3]], [1, 0.75, 1.25])
+        self.assertFalse(drive["selected"]["homing_required"])
+        self.assertIn("travel", drive["rejected"][0]["reasons"])
+
+    def test_tc14_linear_and_holding(self):
+        linear = dict(mode="linear_belt", moving_mass_kg=5, incline_deg=-90, guide_friction_coeff=0.1,
+                      drag_force_n=0, external_force_n=2, linear_speed_mm_per_s=1, accel_time_s=1, stroke_mm=5)
+        report = size_drive(dict(linear, pulley_teeth=20, candidates=["servo_sg90_4v8", "stepper_28byj48_5v"]))
+        self.assertFalse(report["gate_passed"])
+        drive = report["pro_results"]["drive"]
+        self.assertAlmostEqual(drive["load"]["gravity_force_n"], 49.03325)
+        for rejected in drive["rejected"]:
+            self.assertIn("torque", rejected["reasons"])
+            self.assertAlmostEqual(rejected["gravity_torque_n_mm"], 49.03325 * 40 / math.tau)
+        drive = size_drive(dict(linear, mode="linear_leadscrew", lead_mm=math.tau, screw_efficiency=0.35,
+                                ratios=[2], efficiency=0.8, screw_inertia_kg_mm2=2))["pro_results"]["drive"]
+        self.assertAlmostEqual(drive["load"]["total_torque_n_mm"], (49.03325 + 2 + 0.005) / 0.35 + 0.002)
+        choice = drive["selected"]
+        self.assertAlmostEqual(choice["inertia_ratio"], 7 / 4 / 8.2)
+        self.assertAlmostEqual(choice["gravity_torque_n_mm"], 49.03325 / 2)
+        self.assertAlmostEqual(choice["required_torque_n_mm"], drive["load"]["total_torque_n_mm"] / 1.6 + 0.0164)
+        self.assertTrue(drive["load"]["continuous_rotation"])
+
+    def test_tc14_thresholds(self):
+        custom = dict(id="test", kind="servo", rated_torque_n_mm=18, holding_torque_n_mm=100, max_rpm=20)
+        request = dict(ROTARY, loads=[dict(kind="point_mass", mass_kg=1)], candidates=[custom],
+                       eccentric_mass_kg=1, cg_radius_mm=1, tilt_deg=90, friction_torque_n_mm=10 - 9.80665)
+        self.assertFalse(size_drive(request)["gate_passed"])
+        with self.assertRaises(SynthValidationError):
+            size_drive(dict(request, required_safety_factor=1.8))
+        waived = dict(request, required_safety_factor=1.8, waiver_reason="Test rig")
+        self.assertEqual(_ids(size_drive(waived)), ["SYNTH_DRIVE-WAIVED-SF"])
+        custom["rated_torque_n_mm"] = 12
+        self.assertEqual(_ids(size_drive(waived)), ["SYNTH_DRIVE-UNDERSIZED"])
+        with self.assertRaises(SynthValidationError):
+            size_drive(dict(waived, required_safety_factor=1.2))
+        custom.update(rated_torque_n_mm=100, holding_torque_n_mm=3)
+        self.assertFalse(size_drive(waived)["gate_passed"])
+
+    def test_tc14_decimal_threshold_matches_k0(self):
+        request = dict(ROTARY, loads=[dict(kind="point_mass", mass_kg=1)], friction_torque_n_mm=0.28,
+                       candidates=[dict(id="test", kind="servo", rated_torque_n_mm=0.7,
+                                        holding_torque_n_mm=1, max_rpm=60)])
+        self.assertEqual(size_drive(request)["findings"], [])
+
+    def test_tc15_geometry(self):
+        for z in (20, 60):
+            result = solve_mechanism({"belt": dict(BELT, z1=z, z2=z, target_center_mm=80,
+                                                   available_belt_teeth=[40, 60, 100, 140])})
+            belt = result["pro_results"]["mechanism"]["belt"]
+            self.assertEqual(belt["selected"]["center_mm"], 80)
+            self.assertTrue(all(alt["center_mm"] > 0 for alt in belt["alternatives"]))
+        for teeth in (125, 130, 1000, 5000):
+            report = solve_mechanism({"belt": dict(BELT, available_belt_teeth=[teeth])})
+            selected = report["pro_results"]["mechanism"]["belt"]["selected"]
+            c, delta = selected["center_mm"], 44 / math.pi
+            length = 2 * math.sqrt(c*c - delta*delta) + 76 + 2 * delta * math.asin(delta / c)
+            self.assertAlmostEqual(length, 2 * teeth, delta=1e-11)
+            self.assertLessEqual(selected["iterations"], 64)
+
+    def test_review_belt_inclusive_center(self):
+        belt = dict(pitch_mm=0.13, z1=20, z2=20, target_center_mm=10.075, max_center_mm=10.075,
+                    available_belt_teeth=[175])
+        self.assertTrue(solve_mechanism(dict(belt=belt))["gate_passed"])
+        belt["max_center_mm"] = 10.074
+        self.assertFalse(solve_mechanism(dict(belt=belt))["gate_passed"])
+
+    def test_tc15_unavailable_and_wrap(self):
+        small = solve_mechanism({"belt": dict(BELT, z1=10)})
+        self.assertEqual(set(_ids(small)), {"SYNTH_MECHANISM-BELT-TIM", "SYNTH_MECHANISM-PULLEY-SMALL"})
+        none = solve_mechanism({"belt": dict(BELT, z1=20, z2=20, min_center_mm=99, max_center_mm=101,
+                                             available_belt_teeth=[20, 110, 130, 150])})
+        self.assertEqual(_ids(none), ["SYNTH_MECHANISM-NO-BELT"])
+        self.assertEqual([e["center_mm"] for e in none["pro_results"]["mechanism"]["belt"]["alternatives"]],
+                         [90, 110])
+
+    def test_tc16_spans(self):
+        def run(**kw):
+            report = solve_mechanism(dict(bearing_spans=[dict(id="a", **kw)]))
+            return report, report["pro_results"]["mechanism"]["bearing_spans"][0]
+
+        line = dict(kind="linear_2to1", force_distance_mm=508, current_span_mm=254)
+        self.assertFalse(run(**line)[0]["gate_passed"])
+        self.assertEqual(run(**line, waiver_reason="Fixture")[0]["summary"]["advisory"], 1)
+        self.assertEqual(run(kind="linear_2to1", force_distance_mm=0)[1]["recommended_span_mm"], 10)
+        shaft = dict(kind="rotary_overhang", overhang_mm=20, shaft_d_mm=5, bearing_c0r_n=1370)
+        self.assertIsNone(run(**shaft)[1]["static_safety_factor"])
+        report, span = run(**shaft, radial_load_n=600, max_tip_runout_mm=0.02)
+        self.assertTrue(report["gate_passed"])
+        self.assertGreaterEqual(span["static_safety_factor"], 2)
+        self.assertLessEqual(span["tip_runout_mm"], 0.02)
+        self.assertEqual(span["recommended_span_mm"], 141.5)
+        self.assertEqual(run(**shaft, max_tip_runout_mm=0.02)[1]["recommended_span_mm"], 120)
+        self.assertEqual(set(_ids(run(**shaft, radial_load_n=685, max_tip_runout_mm=0.015)[0])),
+                         {"SYNTH_MECHANISM-RUNOUT-IMPOSSIBLE", "SYNTH_MECHANISM-BEARING-LOAD"})
+        self.assertTrue(run(**dict(shaft, overhang_mm=0), radial_load_n=685, max_tip_runout_mm=0.015)[0]["gate_passed"])
+        for x, severity in ((9, "blocker"), (10, "advisory"), (25, "advisory")):
+            r, _ = run(**dict(shaft, overhang_mm=40), current_span_mm=x, waiver_reason="Bench")
+            self.assertEqual(_by_id(r, "SYNTH_MECHANISM-SHAFT-SPAN")["severity"], severity)
+
+    def shop(self, **kwargs):
+        return resolve_shop_limits(kwargs, mnx_home=self.home)
+
+    def record(self, kind, name, status, **kwargs):
+        src = dict(citation="Test", version_or_year=2026, accessed_or_measured_date="2026-12-01")
+        record = dict(kind=kind, name=name, id=name, schema_version=1, status=status, source=src,
+                      updated_at="2026-12-01T00:00:00Z", **kwargs)
+        if status == "measured":
+            record["measurement_meta"] = dict(measured_date="2026-12-01", instrument="Caliper",
+                                              sample_count=3, conditions="Test")
+        path = self.home / "library" / kind / (name + ".json")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(record), encoding="utf-8")
+
+    def test_review_span_at_exact_half_mm_increment(self):
+        span = dict(id="a", kind="rotary_overhang", overhang_mm=20, shaft_d_mm=5,
+                    radial_clearance_mm=0.004, max_tip_runout_mm=0.009)
+        report = solve_mechanism(dict(bearing_spans=[span]))
+        self.assertEqual(report["pro_results"]["mechanism"]["bearing_spans"][0]["recommended_span_mm"], 32)
+
+    def test_tc17_priority_and_thickness(self):
+        self.record("machines", "laser_a", "measured", process="laser", envelope_mm=dict(x=200, y=150),
+                    specs={"kerf_w": dict(unit="mm", value=0.18), "other": dict(unit="mm", value=42)})
+        for status, kerf in (("supplier", 0.18), ("measured", 0.16)):
+            self.record("materials", "clear", status, category="acrylic", processes=["laser"],
+                        specs={"sheet_t": dict(unit="mm", value=3.15), "kerf_w": dict(unit="mm", value=0.16)})
+            req = dict(process="laser", material="clear", machine="laser_a", param_prefix="lid_")
+            fab = self.shop(**req, thickness_mm=5)["params_patch"]["fab"]
+            self.assertEqual(set(fab), synth.shop_limit_keys("laser", "lid_"))
+            self.assertEqual(fab["lid_sheet_t"]["value"], 5)
+            self.assertEqual(fab["lid_kerf_w"]["value"], kerf)
+            self.assertEqual(fab["lid_kerf_w"]["source_ref"]["instrument"], "Caliper")
+            self.assertEqual(self.shop(**req, thickness_mm=3)["params_patch"]["fab"]["lid_sheet_t"]["value"], 3.15)
+
+    def test_tc17_process_defaults(self):
+        for process, material in (("sla", "resin"), ("sls", "pa12"), ("fdm", "petg"), ("cnc_mill", "pom"),
+                                  ("cnc_turn", "brass"), ("cnc_2d", "mdf"), ("sheet_metal", "a5052_h32")):
+            req = dict(process=process, material=material)
+            if process == "sheet_metal":
+                req = SHEET
+            if process == "cnc_2d":
+                req.update(thickness_mm=5)
+            patch = self.shop(**req)["params_patch"]
+            self.assertEqual(set(patch["fab"]), synth.shop_limit_keys(process))
+            self.assertEqual(validate_params_doc(synth.apply_params_patch(_spacer_base(), patch)), [])
+        fab = self.shop(**SHEET)["params_patch"]["fab"]
+        self.assertEqual(fab["sheet_t"]["status"], "supplier")
+        self.assertIn("meviy", fab["sheet_t"]["source_ref"]["url"])
+        self.assertEqual(fab["flange_len_min"]["value"], 10)
+        self.assertEqual(fab["bend_hole_dist_min"]["value"], 6)
+        mill = dict(process="cnc_mill", material="a6061_t6", max_pocket_depth_mm=25)
+        self.assertEqual(self.shop(**mill)["params_patch"]["fab"]["cnc_min_corner_r"]["value"], 3.225)
+        for values in (dict(mill, corner_r_mm=1.5), dict(mill, corner_r_mm=0.1), dict(mill, max_pocket_depth_mm=121)):
+            self.assertEqual(_ids(self.shop(**values)), ["SYNTH_SHOP_LIMITS-POCKET-DEPTH"])
+
+    def test_tc17_supplier_gauges_and_grade(self):
+        thin = dict(SHEET, supplier="jlccnc", thickness_mm=0.8)
+        self.assertTrue(self.shop(**thin)["gate_passed"])
+        self.assertIn("SYNTH_SHOP_LIMITS-GAUGE", _ids(self.shop(**dict(thin, material="brass", thickness_mm=2))))
+        stock = dict(SHEET, supplier="sendcutsend", thickness_mm=2.032)
+        fab = self.shop(**stock)["params_patch"]["fab"]
+        self.assertEqual((fab["k_factor"]["value"], fab["k_factor"]["status"]), (0.48, "supplier"))
+
+    def test_review_gauge_endpoints(self):
+        for offset in (-0.000001, 0.000001, 0.0000011):
+            report = self.shop(**dict(SHEET, thickness_mm=2 + offset))
+            self.assertEqual(report["gate_passed"], abs(offset) <= 1e-6)
+
+    def test_review_equal_ratio_distances(self):
+        drive = size_drive(dict(ROTARY, ratios=[1.4, 0.6]))["pro_results"]["drive"]
+        self.assertEqual(drive["selected"]["ratio"], 0.6)
+
+    def test_review_sheet_stock_for_laser_and_router(self):
+        for process, material in (("cnc_2d", "a5052_h32"), ("laser", "acrylic"), ("laser", "petg")):
+            report = self.shop(process=process, material=material, thickness_mm=1.7, supplier="sendcutsend")
+            self.assertIn("SYNTH_SHOP_LIMITS-GAUGE", _ids(report))
+            self.assertEqual(report["params_patch"]["fab"], {})
+        for process, material, thickness in (("cnc_2d", "plywood", 9), ("laser", "acrylic", 3)):
+            report = self.shop(process=process, material=material, thickness_mm=thickness, supplier="sendcutsend")
+            self.assertTrue(report["gate_passed"])
+            self.assertIn("/materials/", report["params_patch"]["fab"]["sheet_t"]["source_ref"]["url"])
+
+    def test_tc18_guards(self):
+        self.record("materials", "unsafe", "guideline", processes=["cnc_2d"], category="other",
+                    laser_safe=False, hazard_note="Do not laser")
+        for name in ("pvc", "vinyl", "synthetic_leather", "ptfe", "fluoroelastomer", "unsafe"):
+            report = self.shop(process="laser", material=name, thickness_mm=3, fume_extraction_verified=True)
+            self.assertEqual(_ids(report), ["SYNTH_SHOP_LIMITS-HAZARD-MATERIAL"])
+            self.assertEqual(report["params_patch"]["fab"], {})
+        for verified in (True, False):
+            report = self.shop(process="laser", material="abs", thickness_mm=3, fume_extraction_verified=verified)
+            self.assertEqual(report["gate_passed"], verified)
+            self.assertEqual(_ids(report), ["SYNTH_SHOP_LIMITS-LASER-VENT"])
+        for req, code in ((dict(SHEET, material="a6061_t6"), "BEND-CRACK"), (dict(SHEET, thickness_mm=1.7), "GAUGE"),
+                          (dict(process="fdm", material="pla", supplier="sendcutsend"), "UNSUPPORTED-PROCESS")):
+            report = self.shop(**req)
+            self.assertIn("SYNTH_SHOP_LIMITS-" + code, _ids(report))
+            self.assertFalse(report["gate_passed"])
+
+    def test_tc19_bundle(self):
+        self.assertEqual(register_pro_synth_solvers(), register_pro_synth_solvers())
+        request = _spacer_fastener_request(SPACER_LOOP)
+        request.update(shop_limits=SHEET, drive=ROTARY, mechanism=dict(belt=BELT))
+        base = _spacer_base()
+        free = synth.run_synthesis_bundle(request, base_params_doc=base, tier="free")
+        self.assertEqual(free["pro_results"]["status"], "unverified_tier_free")
+        self.assertEqual(free["summary"], dict(unverified=3, **{"pass": 2}, advisory=0, blocker=0))
+        request["fastener_beam"]["fasteners"][0]["depends_params"] = ["sheet_t", "spacer_t"]
+
+        def run():
+            return synth.run_synthesis_bundle(request, base_params_doc=base, mnx_home=self.home, tier="pro")
+
+        report = run()
+        self.assertTrue(report["gate_passed"])
+        merged = synth.apply_params_patch(base, report["params_patch"])
+        self.assertEqual(merged["params"]["pcb_screw_len"]["verified_with"], dict(sheet_t=2, spacer_t=11.6))
+
+    def test_tc20_conflicts(self):
+        register_pro_synth_solvers()
+        request = _spacer_fastener_request(SPACER_LOOP)
+        request.update(shop_limits=SHEET)
+
+        def run():
+            return synth.run_synthesis_bundle(request, base_params_doc=_spacer_base(), mnx_home=self.home, tier="pro")
+
+        request["fastener_beam"]["fasteners"][0]["depends_params"] = ["sheet_t", "pcb_t"]
+        request["tolerance"]["loops"] = [dict(SPACER_LOOP, target_param="pcb_screw_len")]
+        with self.assertRaisesRegex(SynthValidationError, "different definitions"):
+            run()
+        request["tolerance"]["loops"] = [dict(SPACER_LOOP, target_param="sheet_t")]
+        with self.assertRaises(SynthValidationError):
+            run()
+        with self.assertRaises(SynthValidationError):
+            self.shop(**SHEET, param_prefix="SM_")
+
+    def test_tc21_invalid(self):
+        bad_motor = dict(id="bad", kind="stepper", rotor_inertia_kg_mm2=0, max_rpm=20,
+                         holding_torque_n_mm=20, rated_torque_n_mm=15)
+        for update in (dict(efficiency=0), dict(efficiency=1.2), dict(target_rpm=True), dict(ratios=[False]),
+                       dict(loads=[dict(kind="point_mass", offset_mm=-1, mass_kg=1)]),
+                       dict(candidates=[bad_motor]), dict(friction_torque_n_mm=math.inf),
+                       dict(travel_deg=math.nan), dict(ratios=[1e-200]), dict(accel_time_s=1e-320)):
+            with self.subTest(update=update), self.assertRaises(SynthValidationError):
+                size_drive(dict(ROTARY, **update))
+        for update in (dict(z1=10.0), dict(pitch_mm=3), dict(available_belt_teeth=[True]),
+                       dict(target_center_mm=math.inf), dict(flange_height_mm=False)):
+            with self.assertRaises(SynthValidationError):
+                solve_mechanism(dict(belt=dict(BELT, **update)))
+        for tool, req in (("mechanism", dict(belt=BELT)), ("shop_limits", SHEET), ("drive", ROTARY),
+                          ("tolerance", dict(loops=[SPACER_LOOP])), ("fastener_beam", dict(fasteners=[]))):
+            register_pro_synth_solvers()
+            with self.assertRaisesRegex(SynthValidationError, "unknown keys"):
+                synth.run_synthesis_bundle({tool: dict(req, typo=42)}, tier="pro", mnx_home=self.home)
+        for update in (dict(thickness_mm=True), dict(bend_angle_deg=math.nan), dict(supplier="../a")):
+            with self.assertRaises(SynthValidationError):
+                self.shop(**dict(SHEET, **update))
+
+
+class TestSynthesisCLI(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.base = self.root / "v01.json"
+        self.base.write_text(json.dumps(_spacer_base("v01", ())), encoding="utf-8")
+        self.target = self.root / "saved.json"
+        self.out = self.root / "report.json"
+
+    def cli(self, code, *args, stdin=None):
+        script = PLUGIN_ROOT / "skills" / "monozukuri-next-design" / "scripts" / "synthesize.py"
+        env = dict(os.environ, HOME=str(self.root), MNX_HOME=str(self.root / "mnx"),
+                   PYTHONPATH=os.pathsep.join([str(self.root), str(PLUGIN_PYTHON_DIR)]))
+        result = subprocess.run([sys.executable, str(script), *map(str, args)], env=env, cwd=self.root,
+                                text=True, capture_output=True, input=stdin)
+        self.assertEqual(result.returncode, code, result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        return result.stdout
+
+    def test_tc22_success_and_protection(self):
+        (self.root / "mnx_core.py").write_text("raise RuntimeError('shadowed')", encoding="utf-8")
+        for tool, req in (("drive", ROTARY), ("mechanism", dict(belt=BELT)), ("shop_limits", SHEET),
+                          ("tolerance", dict(loops=[SPACER_LOOP])),
+                          ("fastener_beam", dict(fasteners=[_fastener(target_kind="insert", through_parts_mm=[3])]))):
+            report = json.loads(self.cli(0, tool, "--request", json.dumps(req), "--params", self.base, "--json"))
+            self.assertTrue(report["gate_passed"])
+            self.assertEqual(len(report["evaluated_checks"]), 1)
+        args = ["bundle", "--input", "-", "--params", self.base, "--apply-params", self.target, "--out", self.out]
+        request = _spacer_fastener_request(SPACER_LOOP)
+        report = json.loads(self.cli(0, *args, "--json", stdin=json.dumps(request)))
+        self.assertEqual(report, json.loads(self.out.read_text()))
+        saved = self.target.read_bytes()
+        self.assertEqual(validate_params_doc(json.loads(saved)), [])
+        request.update(shop_limits=dict(SHEET, thickness_mm=1.7))
+        self.cli(3, *args, stdin=json.dumps(request))
+        self.assertEqual(saved, self.target.read_bytes())
+        self.assertFalse(json.loads(self.out.read_text())["gate_passed"])
+        self.cli(1, *args[:-1], self.target, stdin=json.dumps(request))
+        self.assertEqual(saved, self.target.read_bytes())
+
+    def test_tc24_import_and_registry_without_site_packages(self):
+        code = ("import sys; sys.path.insert(0, sys.argv[1]); "
+                "from mnx_core import synth; assert 'mnx_pro' not in sys.modules; "
+                "from mnx_pro import register_pro_synth_solvers; "
+                "assert len(register_pro_synth_solvers()) == 3; "
+                "assert set(synth.PRO_SYNTH_TOOLS) == {s.tool_id for s in synth.list_synth_solvers('pro')}")
+        subprocess.run([sys.executable, "-I", "-S", "-c", code, str(PLUGIN_PYTHON_DIR)], check=True)
+
+    def test_review_output_paths_cannot_contain_each_other(self):
+        for target, out in ((self.target, self.target / "report.json"), (self.out / "params.json", self.out)):
+            self.cli(1, "shop_limits", "--request", json.dumps(dict(SHEET, thickness_mm=1.7)),
+                     "--params", self.base, "--apply-params", target, "--out", out)
+            self.assertFalse(self.target.exists())
+            self.assertFalse(self.out.exists())
+
+    def test_review_invalid_home_path(self):
+        self.cli(1, "drive", "--request", json.dumps(ROTARY), "--out", "~mnx_invalid_test_user_442/report.json")
+
+    def test_tc22_bad_input(self):
+        self.cli(2, "drive")
+        self.cli(2, "drive", "--request", "{}", "--input", "-")
+        self.cli(2, "drive", "--request", "{}", "--apply-params", self.target)
+        self.cli(1, "drive", "--request", json.dumps(ROTARY), "--tier", "free")
+        for raw in ('{"drive":{},"drive":{}}', '{"drive":{"x":NaN}}', '{"drive":{"x":Infinity}}',
+                    '{"drive":{"x":1e999}}', 'null', '[]', '{'):
+            self.cli(1, "bundle", "--tier", "free", "--request", raw)
+        self.cli(1, "drive", "--request", json.dumps(ROTARY), "--out", "~/.monozukuri/result.json")
+        self.assertFalse((self.root / ".monozukuri").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
