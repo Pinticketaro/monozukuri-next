@@ -1,10 +1,13 @@
 from __future__ import annotations
 
+import json
 import math
 import re
 from dataclasses import dataclass
+from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Dict, FrozenSet, Iterator, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, FrozenSet, Iterator, List, Mapping, Optional, Sequence, Tuple, Union
+from xml.sax.saxutils import escape as _xml_escape
 
 from .audit_manifest import (
     AXIS_VECTORS,
@@ -21,6 +24,7 @@ from .safe_expr import is_finite_real
 from .synth import TAPPED_MIN_RATIO
 
 __all__ = [
+    "AssemblyResult",
     "BearingSeatResult",
     "CadError",
     "CadGeometryError",
@@ -29,10 +33,12 @@ __all__ = [
     "CadTierError",
     "CadValidationError",
     "DRIVE_LOCK_TYPES",
+    "FREE_EXPORT_FORMATS",
     "FastenerPairResult",
     "FlatPatternEntry",
     "HOLE_CALLOUT_KINDS",
     "HoleCallout",
+    "IoCutoutResult",
     "JointEntry",
     "Keepout",
     "PartEntry",
@@ -44,10 +50,15 @@ __all__ = [
     "build_skeleton",
     "catalog_part",
     "connect_joints",
+    "export_free_formats",
     "extrusion_frame",
     "fastener_pair",
     "gt2_pulley",
+    "io_cutout_pair",
+    "lip_groove_pair",
+    "normalize_project_output",
     "shaft_hub_pair",
+    "tab_slot_pair",
 ]
 
 Vec3 = Tuple[float, float, float]
@@ -62,6 +73,14 @@ FLAT_PATTERN_PROCESSES: FrozenSet[str] = frozenset({"laser", "cnc_2d", "sheet_me
 FASTENER_HEAD_TYPES: FrozenSet[str] = frozenset({"socket", "pan", "countersunk", "hex"})
 FASTENER_RECESS_TYPES: FrozenSet[str] = frozenset(
     {"none", "counterbore", "bridge_counterbore", "countersink"}
+)
+IO_CUTOUT_SHAPES: FrozenSet[str] = frozenset({"obround", "rect", "circle"})
+FREE_EXPORT_FORMATS: FrozenSet[str] = frozenset({"3mf", "stl", "glb", "svg"})
+KERF_MODES: FrozenSet[str] = frozenset({"precompensated", "slicer_lightburn"})
+PRINT_PROCESSES: FrozenSet[str] = frozenset({"fdm", "sla", "sls"})
+CUT2D_PROCESSES: FrozenSet[str] = frozenset({"laser", "cnc_2d"})
+ASSEMBLY_OUTPUT_KEYS: FrozenSet[str] = frozenset(
+    {"skeleton", "parts", "keepouts", "joints", "flat_patterns", "fasteners", "external_interfaces"}
 )
 
 HOLE_ID_RE = re.compile(r"^[A-Za-z0-9_.-]+\Z")
@@ -121,6 +140,27 @@ def _b3d() -> Any:
             "build123d is required for 3D CAD execution; run inside ~/.monozukuri-next/venv"
         ) from exc
     return build123d
+
+
+def _shapely() -> Tuple[Any, Any]:
+    try:
+        from shapely import geometry as sgeom
+        from shapely import ops as sops
+    except ImportError as exc:
+        raise CadRuntimeError(
+            "shapely is required for 2D kerf compensation and SVG export; run inside ~/.monozukuri-next/venv"
+        ) from exc
+    return sgeom, sops
+
+
+def _trimesh() -> Any:
+    try:
+        import trimesh
+    except ImportError as exc:
+        raise CadRuntimeError(
+            "trimesh is required for GLB export; run inside ~/.monozukuri-next/venv"
+        ) from exc
+    return trimesh
 
 
 def _freeze_value(value: Any) -> Any:
@@ -468,7 +508,7 @@ class PartEntry:
 class Keepout:
     id: str
     kind: str
-    parent_part: str
+    parent_part: Optional[str]
     exclude_parts: Tuple[str, ...]
     solid: Any
     spec: Mapping[str, object]
@@ -477,7 +517,8 @@ class Keepout:
         _require_nonempty_str(self.id, "id")
         if type(self.kind) is not str or self.kind not in KEEPOUT_KINDS:
             raise CadValidationError(f"kind must be one of {sorted(KEEPOUT_KINDS)}, got {self.kind!r}")
-        _validate_part_key(self.parent_part, "parent_part")
+        if self.parent_part is not None:
+            _validate_part_key(self.parent_part, "parent_part")
         if not isinstance(self.exclude_parts, (tuple, list)):
             raise CadValidationError("exclude_parts must be a tuple or list of part keys")
         excl = tuple(_validate_part_key(p, "exclude_parts") for p in self.exclude_parts)
@@ -2189,3 +2230,1021 @@ def bearing_seat_pair(
         joint_entry=joint_entry,
         hole_callouts=tuple(callouts),
     )
+
+
+@dataclass(frozen=True)
+class IoCutoutResult:
+    panel_part: Any
+    plug_keepout: Keepout
+    measured_wall_recess_mm: float
+    reach_ok: bool
+    interface_meta: Mapping[str, object]
+
+
+def _resolve_io_spec(
+    port_kind: str,
+    custom_spec: Optional[Mapping[str, object]],
+) -> Dict[str, Any]:
+    kind_norm = _require_nonempty_str(port_kind, "port_kind").strip().lower()
+    if kind_norm == "custom":
+        if not isinstance(custom_spec, Mapping):
+            raise CadValidationError("custom_spec mapping is required when port_kind == 'custom'")
+        shape = str(custom_spec.get("cutout_shape", "rect")).strip().lower()
+        if shape not in IO_CUTOUT_SHAPES:
+            raise CadValidationError(f"custom_spec.cutout_shape must be one of {sorted(IO_CUTOUT_SHAPES)}, got {shape!r}")
+        cut_w = _require_pos(custom_spec.get("cutout_w_mm"), "custom_spec.cutout_w_mm")
+        cut_h = _require_pos(custom_spec.get("cutout_h_mm"), "custom_spec.cutout_h_mm")
+        default_r = 0.0 if shape == "rect" else min(cut_w, cut_h) / 2.0
+        cut_r = _require_nonneg(custom_spec.get("cutout_r_mm", default_r), "custom_spec.cutout_r_mm")
+        tongue_w = _require_pos(custom_spec.get("plug_tongue_w_mm", cut_w), "custom_spec.plug_tongue_w_mm")
+        tongue_h = _require_pos(custom_spec.get("plug_tongue_h_mm", cut_h), "custom_spec.plug_tongue_h_mm")
+        overmold_w = _require_pos(custom_spec.get("plug_overmold_w_mm", max(tongue_w, cut_w)), "custom_spec.plug_overmold_w_mm")
+        overmold_h = _require_pos(custom_spec.get("plug_overmold_h_mm", max(tongue_h, cut_h)), "custom_spec.plug_overmold_h_mm")
+        tongue_depth = _require_pos(custom_spec.get("tongue_depth_mm", 5.0), "custom_spec.tongue_depth_mm")
+        cat_recess = _require_nonneg(custom_spec.get("max_wall_recess_mm", 1.5), "custom_spec.max_wall_recess_mm")
+    else:
+        try:
+            item = get_catalog_item("io_connector", kind_norm)
+        except CatalogNotFoundError as exc:
+            raise CadValidationError(f"unsupported port_kind: {port_kind!r}") from exc
+        dims = item.dims_mm
+        shape = str(item.metadata.get("cutout_shape", "rect")).strip().lower()
+        cut_w = float(dims["cutout_w_mm"])
+        cut_h = float(dims["cutout_h_mm"])
+        cut_r = float(dims["cutout_r_mm"])
+        tongue_w = float(dims["plug_tongue_w_mm"])
+        tongue_h = float(dims["plug_tongue_h_mm"])
+        overmold_w = float(dims["plug_overmold_w_mm"])
+        overmold_h = float(dims["plug_overmold_h_mm"])
+        tongue_depth = float(dims["tongue_depth_mm"])
+        cat_recess = float(dims["max_wall_recess_mm"])
+    if tongue_w > overmold_w or tongue_h > overmold_h:
+        raise CadValidationError("plug_tongue dimensions must be <= plug_overmold dimensions")
+    return {
+        "kind": kind_norm,
+        "cutout_shape": shape,
+        "cutout_w_mm": cut_w,
+        "cutout_h_mm": cut_h,
+        "cutout_r_mm": cut_r,
+        "plug_tongue_w_mm": tongue_w,
+        "plug_tongue_h_mm": tongue_h,
+        "plug_overmold_w_mm": overmold_w,
+        "plug_overmold_h_mm": overmold_h,
+        "tongue_depth_mm": tongue_depth,
+        "max_wall_recess_mm": cat_recess,
+    }
+
+
+def io_cutout_pair(
+    panel_part: Any,
+    port_face_loc: Any,
+    port_kind: str = "usb_c",
+    *,
+    panel_clr: float = 0.8,
+    cut_depth_mm: float = 30.0,
+    plug_ext_mm: float = 40.0,
+    custom_spec: Optional[Mapping[str, object]] = None,
+    max_wall_recess_mm: Optional[float] = None,
+    check_reach: bool = True,
+    panel_part_key: str = "panel",
+    interface_id: str = "io_1",
+) -> IoCutoutResult:
+    """Cut an I/O port opening in panel_part, verify overmold reach, and build stepped_prism keepout and K0 metadata."""
+    _validate_single_solid(panel_part, "panel_part")
+    origin, _, y_dir, z_dir = _extract_location(port_face_loc, "port_face_loc")
+    spec = _resolve_io_spec(port_kind, custom_spec)
+    clr = _require_nonneg(panel_clr, "panel_clr")
+    cut_d = _require_pos(cut_depth_mm, "cut_depth_mm")
+    plug_ext = _require_pos(plug_ext_mm, "plug_ext_mm")
+    _require_bool(check_reach, "check_reach")
+    _validate_part_key(panel_part_key, "panel_part_key")
+    _require_nonempty_str(interface_id, "interface_id")
+    max_recess = (
+        _require_nonneg(max_wall_recess_mm, "max_wall_recess_mm")
+        if max_wall_recess_mm is not None
+        else float(spec["max_wall_recess_mm"])
+    )
+
+    b3d = _b3d()
+    loc_b3d = (
+        port_face_loc.location
+        if hasattr(port_face_loc, "location") and not hasattr(port_face_loc, "x_axis")
+        else port_face_loc
+    )
+
+    overmold_w = float(spec["plug_overmold_w_mm"])
+    overmold_h = float(spec["plug_overmold_h_mm"])
+    tongue_w = float(spec["plug_tongue_w_mm"])
+    tongue_h = float(spec["plug_tongue_h_mm"])
+    tongue_depth = float(spec["tongue_depth_mm"])
+
+    probe_local = b3d.Box(
+        overmold_w,
+        overmold_h,
+        cut_d,
+        align=(b3d.Align.CENTER, b3d.Align.CENTER, b3d.Align.MIN),
+    )
+    inter = panel_part & probe_local.moved(loc_b3d)
+    inter_solids = inter.solids() if hasattr(inter, "solids") else ()
+    if inter_solids and float(inter.volume) > 1e-6:
+        local_inter = inter.moved(loc_b3d.inverse())
+        measured_recess = max(0.0, float(local_inter.bounding_box().max.Z))
+    else:
+        measured_recess = 0.0
+
+    reach_ok = measured_recess <= max_recess + BOUNDARY_EPS
+    if not reach_ok and check_reach:
+        raise CadGeometryError(
+            f"io_plug_unreachable: measured_wall_recess_mm {measured_recess:.3f} mm > "
+            f"max_wall_recess_mm {max_recess:.3f} mm for {spec['kind']!r}"
+        )
+
+    w_cut = float(spec["cutout_w_mm"]) + 2.0 * clr
+    h_cut = float(spec["cutout_h_mm"]) + 2.0 * clr
+    total_cut_h = cut_d + 2.0 * BOOLEAN_OVERCUT_MM
+    shape_kind = str(spec["cutout_shape"])
+    if shape_kind == "circle":
+        cutter_local = b3d.Cylinder(
+            radius=max(w_cut, h_cut) / 2.0,
+            height=total_cut_h,
+            align=(b3d.Align.CENTER, b3d.Align.CENTER, b3d.Align.MIN),
+        ).moved(b3d.Pos(0.0, 0.0, -BOOLEAN_OVERCUT_MM))
+    elif shape_kind == "obround":
+        r_cut = min(float(spec["cutout_r_mm"]) + clr, min(w_cut, h_cut) / 2.0 - 1e-3)
+        if r_cut > 1e-3:
+            face_2d = b3d.RectangleRounded(w_cut, h_cut, r_cut).faces()[0]
+            cutter_local = b3d.extrude(face_2d, amount=total_cut_h).moved(b3d.Pos(0.0, 0.0, -BOOLEAN_OVERCUT_MM))
+        else:
+            cutter_local = b3d.Box(
+                w_cut,
+                h_cut,
+                total_cut_h,
+                align=(b3d.Align.CENTER, b3d.Align.CENTER, b3d.Align.MIN),
+            ).moved(b3d.Pos(0.0, 0.0, -BOOLEAN_OVERCUT_MM))
+    else:
+        cutter_local = b3d.Box(
+            w_cut,
+            h_cut,
+            total_cut_h,
+            align=(b3d.Align.CENTER, b3d.Align.CENTER, b3d.Align.MIN),
+        ).moved(b3d.Pos(0.0, 0.0, -BOOLEAN_OVERCUT_MM))
+
+    panel_cut = _as_solid(panel_part - cutter_local.moved(loc_b3d), "io_cutout_panel")
+
+    if max_recess > BOUNDARY_EPS:
+        tongue_box = b3d.Box(
+            tongue_w,
+            tongue_h,
+            max_recess + 0.1,
+            align=(b3d.Align.CENTER, b3d.Align.CENTER, b3d.Align.MIN),
+        )
+        overmold_box = b3d.Box(
+            overmold_w,
+            overmold_h,
+            plug_ext,
+            align=(b3d.Align.CENTER, b3d.Align.CENTER, b3d.Align.MIN),
+        ).moved(b3d.Pos(0.0, 0.0, max_recess))
+        plug_local = tongue_box + overmold_box
+    else:
+        plug_local = b3d.Box(
+            overmold_w,
+            overmold_h,
+            plug_ext,
+            align=(b3d.Align.CENTER, b3d.Align.CENTER, b3d.Align.MIN),
+        )
+    plug_solid = _as_solid(plug_local.moved(loc_b3d), "io_plug_keepout_solid")
+
+    plug_keepout = Keepout(
+        id=f"{interface_id}_plug",
+        kind="io_plug",
+        parent_part=None,
+        exclude_parts=(),
+        solid=plug_solid,
+        spec={
+            "shape": "stepped_prism",
+            "origin_mm": list(origin),
+            "direction": list(z_dir),
+            "up_axis": list(y_dir),
+            "tongue_size_mm": [tongue_w, tongue_h, tongue_depth],
+            "overmold_size_mm": [overmold_w, overmold_h, plug_ext],
+            "max_wall_recess_mm": max_recess,
+            "interface_id": interface_id,
+        },
+    )
+    interface_meta: Dict[str, object] = {
+        "id": interface_id,
+        "part": panel_part_key,
+        "kind": str(spec["kind"]),
+        "direction": list(z_dir),
+        "plug_w_mm": overmold_w,
+        "plug_h_mm": overmold_h,
+        "tongue_depth_mm": tongue_depth,
+    }
+    return IoCutoutResult(
+        panel_part=panel_cut,
+        plug_keepout=plug_keepout,
+        measured_wall_recess_mm=round(measured_recess, 6),
+        reach_ok=reach_ok,
+        interface_meta=_freeze_value(interface_meta),
+    )
+
+
+def tab_slot_pair(
+    plate_tab: Any,
+    plate_slot: Any,
+    edge_loc: Any,
+    edge_length_mm: float,
+    tab_thickness_mm: float,
+    slot_thickness_mm: float,
+    *,
+    tab_count: int = 2,
+    tab_width_mm: float = 12.0,
+    slot_fit_mm: float = 0.0,
+    slot_process: str = "laser",
+    slot_material_category: str = "other",
+    router_tool_r_mm: float = 0.0,
+    acrylic_corner_r_mm: float = 0.5,
+    tab_protrusion_mm: Optional[float] = None,
+) -> Tuple[Any, Any]:
+    """Add evenly pitched tabs to plate_tab and cut matching slots (with optional CNC dogbones or acrylic fillets) in plate_slot."""
+    _validate_single_solid(plate_tab, "plate_tab")
+    _validate_single_solid(plate_slot, "plate_slot")
+    _extract_location(edge_loc, "edge_loc")
+    edge_len = _require_pos(edge_length_mm, "edge_length_mm")
+    tab_t = _require_pos(tab_thickness_mm, "tab_thickness_mm")
+    slot_t = _require_pos(slot_thickness_mm, "slot_thickness_mm")
+    n_tabs = _require_int(tab_count, "tab_count")
+    if n_tabs < 1:
+        raise CadValidationError(f"tab_count must be >= 1, got {tab_count!r}")
+    tab_w = _require_pos(tab_width_mm, "tab_width_mm")
+    fit = _require_finite(slot_fit_mm, "slot_fit_mm")
+    if n_tabs * tab_w >= edge_len - BOUNDARY_EPS:
+        raise CadValidationError(
+            f"tab_count * tab_width_mm ({n_tabs * tab_w:.3f}) must be < edge_length_mm ({edge_len:.3f})"
+        )
+    slot_w = tab_w + fit
+    slot_h = tab_t + fit
+    if slot_w <= BOUNDARY_EPS or slot_h <= BOUNDARY_EPS:
+        raise CadValidationError(f"effective slot dimensions ({slot_w:.3f} x {slot_h:.3f}) must be > 0")
+    if type(slot_process) is not str or slot_process not in VALID_PROCESSES:
+        raise CadValidationError(f"slot_process must be one of {sorted(VALID_PROCESSES)}, got {slot_process!r}")
+    if type(slot_material_category) is not str or slot_material_category not in MATERIAL_CATEGORIES:
+        raise CadValidationError(
+            f"slot_material_category must be one of {sorted(MATERIAL_CATEGORIES)}, got {slot_material_category!r}"
+        )
+    tool_r = _require_nonneg(router_tool_r_mm, "router_tool_r_mm")
+    acr_r = _require_nonneg(acrylic_corner_r_mm, "acrylic_corner_r_mm")
+    protrusion = _require_pos(tab_protrusion_mm, "tab_protrusion_mm") if tab_protrusion_mm is not None else slot_t
+
+    b3d = _b3d()
+    loc_b3d = (
+        edge_loc.location
+        if hasattr(edge_loc, "location") and not hasattr(edge_loc, "x_axis")
+        else edge_loc
+    )
+    pitch = edge_len / float(n_tabs)
+    x_centers = [(-edge_len / 2.0) + (i + 0.5) * pitch for i in range(n_tabs)]
+    slot_y_span = max(slot_t, protrusion) + 2.0 * BOOLEAN_OVERCUT_MM
+
+    tabs_local: Optional[Any] = None
+    slots_local: Optional[Any] = None
+    for xc in x_centers:
+        tab_box = b3d.Box(
+            tab_w,
+            protrusion + BOOLEAN_OVERCUT_MM,
+            tab_t,
+            align=(b3d.Align.CENTER, b3d.Align.MIN, b3d.Align.CENTER),
+        ).moved(b3d.Pos(xc, -BOOLEAN_OVERCUT_MM, 0.0))
+        tabs_local = tab_box if tabs_local is None else (tabs_local + tab_box)
+
+        if slot_material_category == "acrylic":
+            r_corner = max(0.5, acr_r)
+            if r_corner >= min(slot_w, slot_h) / 2.0 - 1e-3:
+                raise CadGeometryError(
+                    f"acrylic corner radius {r_corner:.3f} mm too large for slot {slot_w:.3f} x {slot_h:.3f} mm"
+                )
+            slot_plane = b3d.Plane(
+                origin=(xc, -BOOLEAN_OVERCUT_MM, 0.0),
+                x_dir=(1.0, 0.0, 0.0),
+                z_dir=(0.0, 1.0, 0.0),
+            )
+            rr_face = b3d.RectangleRounded(slot_w, slot_h, r_corner).faces()[0].moved(slot_plane.location)
+            slot_piece = b3d.extrude(rr_face, amount=slot_y_span, dir=(0.0, 1.0, 0.0))
+        else:
+            slot_piece = b3d.Box(
+                slot_w,
+                slot_y_span,
+                slot_h,
+                align=(b3d.Align.CENTER, b3d.Align.MIN, b3d.Align.CENTER),
+            ).moved(b3d.Pos(xc, -BOOLEAN_OVERCUT_MM, 0.0))
+
+        if slot_process == "cnc_2d" and tool_r > BOUNDARY_EPS:
+            # 理由: 45 度対角外側へ 0.5*R ずらして円柱を配置し、隅の接線ピンチを避けつつ矩形タブ角を完全に逃がす
+            diag_shift = 0.5 * tool_r / math.sqrt(2.0)
+            for sx in (-1.0, 1.0):
+                for sz in (-1.0, 1.0):
+                    cx = xc + sx * (slot_w / 2.0 + diag_shift)
+                    cz = sz * (slot_h / 2.0 + diag_shift)
+                    cyl_plane = b3d.Plane(
+                        origin=(cx, -BOOLEAN_OVERCUT_MM, cz),
+                        x_dir=(1.0, 0.0, 0.0),
+                        z_dir=(0.0, 1.0, 0.0),
+                    )
+                    dogbone = b3d.Cylinder(
+                        radius=tool_r,
+                        height=slot_y_span,
+                        align=(b3d.Align.CENTER, b3d.Align.CENTER, b3d.Align.MIN),
+                    ).moved(cyl_plane.location)
+                    slot_piece = slot_piece + dogbone
+
+        slots_local = slot_piece if slots_local is None else (slots_local + slot_piece)
+
+    tab_out = _as_solid(plate_tab + tabs_local.moved(loc_b3d), "tab_slot_plate_tab")
+    slot_out = _as_solid(plate_slot - slots_local.moved(loc_b3d), "tab_slot_plate_slot")
+    return tab_out, slot_out
+
+
+def _offset_face_2d(face: Any, amount: float) -> Optional[Any]:
+    b3d = _b3d()
+    try:
+        res = b3d.offset(face, amount=amount, kind=b3d.Kind.INTERSECTION)
+    except Exception:
+        return None
+    if res is None:
+        return None
+    faces = res.faces() if hasattr(res, "faces") else ()
+    if not faces:
+        return None
+    total_area = sum(float(f.area) for f in faces)
+    if total_area <= 1e-6:
+        return None
+    return res
+
+
+def lip_groove_pair(
+    lower_part: Any,
+    upper_part: Any,
+    split_plane: Any,
+    *,
+    lip_h: float = 1.5,
+    lip_w: float = 1.2,
+    reveal_gap: float = 0.4,
+    clr_fit: float = 0.20,
+    clr_z: float = 0.20,
+    min_outer_wall_mm: float = 0.8,
+) -> Tuple[Any, Any]:
+    """Generate a mating tongue-and-groove lip and optional shadow reveal along split_plane for hollow shells."""
+    _validate_single_solid(lower_part, "lower_part")
+    _validate_single_solid(upper_part, "upper_part")
+    origin, x_dir, _, z_dir = _extract_location(split_plane, "split_plane")
+    lh = _require_pos(lip_h, "lip_h")
+    lw = _require_pos(lip_w, "lip_w")
+    rg = _require_nonneg(reveal_gap, "reveal_gap")
+    cf = _require_nonneg(clr_fit, "clr_fit")
+    cz = _require_nonneg(clr_z, "clr_z")
+    min_ow = _require_pos(min_outer_wall_mm, "min_outer_wall_mm")
+
+    b3d = _b3d()
+    plane = b3d.Plane(origin=origin, x_dir=x_dir, z_dir=z_dir)
+    loc_b3d = plane.location
+    loc_inv = loc_b3d.inverse()
+    lower_local = lower_part.moved(loc_inv)
+    upper_local = upper_part.moved(loc_inv)
+
+    eps = 0.05
+    sec_lower = b3d.section(lower_local, section_by=b3d.Plane.XY.offset(-eps))
+    sec_upper = b3d.section(upper_local, section_by=b3d.Plane.XY.offset(eps))
+    lower_faces = sec_lower.faces() if sec_lower is not None and hasattr(sec_lower, "faces") else ()
+    upper_faces = sec_upper.faces() if sec_upper is not None and hasattr(sec_upper, "faces") else ()
+    if not lower_faces or not upper_faces:
+        raise CadGeometryError("split_plane cross-section is empty on lower_part or upper_part")
+
+    face_l = lower_faces[0].moved(b3d.Pos(0.0, 0.0, eps))
+    for f in lower_faces[1:]:
+        face_l = face_l + f.moved(b3d.Pos(0.0, 0.0, eps))
+    face_u = upper_faces[0].moved(b3d.Pos(0.0, 0.0, -eps))
+    for f in upper_faces[1:]:
+        face_u = face_u + f.moved(b3d.Pos(0.0, 0.0, -eps))
+
+    common = face_l & face_u
+    common_faces = common.faces() if common is not None and hasattr(common, "faces") else ()
+    hollow_faces = [f for f in common_faces if len(f.inner_wires()) >= 1]
+    if not hollow_faces:
+        raise CadGeometryError("split_plane common cross-section is empty or not a hollow closed shell")
+
+    lip_solids: List[Any] = []
+    groove_solids: List[Any] = []
+    lower_reveal_solids: List[Any] = []
+    upper_reveal_solids: List[Any] = []
+
+    for hface in hollow_faces:
+        outer_f = b3d.Face(hface.outer_wire())
+        inner_f = b3d.Face(hface.inner_wires()[0])
+
+        lip_outer = _offset_face_2d(inner_f, lw)
+        groove_outer = _offset_face_2d(inner_f, lw + cf)
+        allowed_groove = _offset_face_2d(outer_f, -(rg + min_ow))
+        if lip_outer is None or groove_outer is None or allowed_groove is None:
+            raise CadGeometryError(
+                "insufficient_wall_for_lip: shell wall cannot accommodate lip_w + clr_fit + reveal_gap + min_outer_wall_mm"
+            )
+        overflow = groove_outer - allowed_groove
+        overflow_area = sum(float(f.area) for f in overflow.faces()) if overflow is not None and hasattr(overflow, "faces") else 0.0
+        if overflow_area > 1e-4:
+            raise CadGeometryError(
+                f"insufficient_wall_for_lip: groove exceeds remaining outer wall limit by {overflow_area:.3f} mm^2"
+            )
+
+        lip_band = lip_outer - inner_f
+        lip_faces = lip_band.faces() if lip_band is not None and hasattr(lip_band, "faces") else ()
+        if not lip_faces:
+            raise CadGeometryError("lip_groove_pair generated empty lip cross-section")
+        for lf in lip_faces:
+            lip_solids.append(
+                b3d.extrude(lf, amount=lh + BOOLEAN_OVERCUT_MM).moved(b3d.Pos(0.0, 0.0, -BOOLEAN_OVERCUT_MM))
+            )
+
+        inner_shrunk = _offset_face_2d(inner_f, -0.05)
+        groove_band = (groove_outer - inner_shrunk) if inner_shrunk is not None else groove_outer
+        groove_faces = groove_band.faces() if groove_band is not None and hasattr(groove_band, "faces") else ()
+        if not groove_faces:
+            raise CadGeometryError("lip_groove_pair generated empty groove cross-section")
+        for gf in groove_faces:
+            groove_solids.append(
+                b3d.extrude(gf, amount=lh + cz + BOOLEAN_OVERCUT_MM).moved(b3d.Pos(0.0, 0.0, -BOOLEAN_OVERCUT_MM))
+            )
+
+        if rg > BOUNDARY_EPS:
+            rev_inner = _offset_face_2d(outer_f, -rg)
+            rev_outer = _offset_face_2d(outer_f, 1.0)
+            if rev_inner is None or rev_outer is None:
+                raise CadGeometryError("insufficient_wall_for_lip: cannot form outer reveal_gap step")
+            rev_ring = rev_outer - rev_inner
+            rev_faces = rev_ring.faces() if rev_ring is not None and hasattr(rev_ring, "faces") else ()
+            for rf in rev_faces:
+                lower_reveal_solids.append(
+                    b3d.extrude(rf, amount=rg / 2.0 + BOOLEAN_OVERCUT_MM).moved(b3d.Pos(0.0, 0.0, -rg / 2.0))
+                )
+                upper_reveal_solids.append(
+                    b3d.extrude(rf, amount=rg / 2.0 + BOOLEAN_OVERCUT_MM).moved(b3d.Pos(0.0, 0.0, -BOOLEAN_OVERCUT_MM))
+                )
+
+    lower_mod = lower_local
+    for ls in lip_solids:
+        lower_mod = lower_mod + ls
+    for lrs in lower_reveal_solids:
+        lower_mod = lower_mod - lrs
+
+    upper_mod = upper_local
+    for gs in groove_solids:
+        upper_mod = upper_mod - gs
+    for urs in upper_reveal_solids:
+        upper_mod = upper_mod - urs
+
+    lower_out = _as_solid(lower_mod.moved(loc_b3d), "lip_groove_lower")
+    upper_out = _as_solid(upper_mod.moved(loc_b3d), "lip_groove_upper")
+    return lower_out, upper_out
+
+
+@dataclass(frozen=True)
+class AssemblyResult:
+    skeleton: Any
+    parts: Tuple[PartEntry, ...]
+    keepouts: Tuple[Keepout, ...] = ()
+    joints: Tuple[JointEntry, ...] = ()
+    flat_patterns: Tuple[FlatPatternEntry, ...] = ()
+    fasteners: Tuple[Mapping[str, object], ...] = ()
+    external_interfaces: Tuple[Mapping[str, object], ...] = ()
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.parts, (tuple, list)) or len(self.parts) == 0:
+            raise CadValidationError("AssemblyResult.parts must be a non-empty sequence of PartEntry")
+        parts_t = tuple(self.parts)
+        seen_keys = set()
+        for p in parts_t:
+            if not isinstance(p, PartEntry):
+                raise CadValidationError(f"parts entry must be PartEntry, got {type(p).__name__}")
+            if p.key in seen_keys:
+                raise CadValidationError(f"duplicate part key in AssemblyResult: {p.key!r}")
+            seen_keys.add(p.key)
+        if not isinstance(self.keepouts, (tuple, list)):
+            raise CadValidationError("keepouts must be a sequence of Keepout")
+        keepouts_t = tuple(self.keepouts)
+        for ko in keepouts_t:
+            if not isinstance(ko, Keepout):
+                raise CadValidationError(f"keepouts entry must be Keepout, got {type(ko).__name__}")
+        if not isinstance(self.joints, (tuple, list)):
+            raise CadValidationError("joints must be a sequence of JointEntry")
+        joints_t = tuple(self.joints)
+        for j in joints_t:
+            if not isinstance(j, JointEntry):
+                raise CadValidationError(f"joints entry must be JointEntry, got {type(j).__name__}")
+        if not isinstance(self.flat_patterns, (tuple, list)):
+            raise CadValidationError("flat_patterns must be a sequence of FlatPatternEntry")
+        fps_t = tuple(self.flat_patterns)
+        seen_fp_keys = set()
+        for fp in fps_t:
+            if not isinstance(fp, FlatPatternEntry):
+                raise CadValidationError(f"flat_patterns entry must be FlatPatternEntry, got {type(fp).__name__}")
+            if fp.part_key in seen_fp_keys:
+                raise CadValidationError(f"duplicate flat_patterns part_key in AssemblyResult: {fp.part_key!r}")
+            seen_fp_keys.add(fp.part_key)
+        if not isinstance(self.fasteners, (tuple, list)):
+            raise CadValidationError("fasteners must be a sequence of mappings")
+        fasteners_t = []
+        for f in self.fasteners:
+            if not isinstance(f, Mapping):
+                raise CadValidationError(f"fasteners entry must be a mapping, got {type(f).__name__}")
+            fasteners_t.append(_freeze_value(f))
+        if not isinstance(self.external_interfaces, (tuple, list)):
+            raise CadValidationError("external_interfaces must be a sequence of mappings")
+        ifaces_t = []
+        for iface in self.external_interfaces:
+            if not isinstance(iface, Mapping):
+                raise CadValidationError(f"external_interfaces entry must be a mapping, got {type(iface).__name__}")
+            ifaces_t.append(_freeze_value(iface))
+        object.__setattr__(self, "parts", parts_t)
+        object.__setattr__(self, "keepouts", keepouts_t)
+        object.__setattr__(self, "joints", joints_t)
+        object.__setattr__(self, "flat_patterns", fps_t)
+        object.__setattr__(self, "fasteners", tuple(fasteners_t))
+        object.__setattr__(self, "external_interfaces", tuple(ifaces_t))
+
+
+def normalize_project_output(raw_dict: Any) -> AssemblyResult:
+    """Validate and normalize build_project(prm) output into a frozen AssemblyResult."""
+    if isinstance(raw_dict, AssemblyResult):
+        return raw_dict
+    if not isinstance(raw_dict, Mapping):
+        raise CadValidationError(f"project output must be a mapping or AssemblyResult, got {type(raw_dict).__name__}")
+    unknown = set(raw_dict.keys()) - ASSEMBLY_OUTPUT_KEYS
+    if unknown:
+        raise CadValidationError(f"unknown keys in project output: {sorted(unknown)}")
+    if "parts" not in raw_dict:
+        raise CadValidationError("project output must include 'parts'")
+    raw_fps = raw_dict.get("flat_patterns", ())
+    if isinstance(raw_fps, Mapping):
+        fp_items: List[FlatPatternEntry] = []
+        for fp_key, fp_val in raw_fps.items():
+            if not isinstance(fp_val, FlatPatternEntry):
+                raise CadValidationError(f"flat_patterns[{fp_key!r}] must be FlatPatternEntry, got {type(fp_val).__name__}")
+            if fp_key != fp_val.part_key:
+                raise CadValidationError(
+                    f"flat_patterns mapping key {fp_key!r} does not match entry.part_key {fp_val.part_key!r}"
+                )
+            fp_items.append(fp_val)
+        norm_fps: Any = tuple(fp_items)
+    else:
+        norm_fps = raw_fps
+    return AssemblyResult(
+        skeleton=raw_dict.get("skeleton"),
+        parts=raw_dict["parts"],
+        keepouts=raw_dict.get("keepouts", ()),
+        joints=raw_dict.get("joints", ()),
+        flat_patterns=norm_fps,
+        fasteners=raw_dict.get("fasteners", ()),
+        external_interfaces=raw_dict.get("external_interfaces", ()),
+    )
+
+
+def _validate_out_dir(out_dir: Union[Path, str]) -> Path:
+    if not isinstance(out_dir, (str, Path)):
+        raise CadValidationError(f"out_dir must be a str or Path, got {type(out_dir).__name__}")
+    raw_str = str(out_dir).strip()
+    if not raw_str:
+        raise CadValidationError("out_dir must not be empty")
+    raw_path = Path(raw_str)
+    if ".." in raw_path.parts:
+        raise CadValidationError(f"out_dir must not contain '..' traversal: {raw_str!r}")
+    expanded = raw_path.expanduser()
+    if expanded.is_symlink():
+        raise CadValidationError(f"out_dir must not be a symlink: {raw_str!r}")
+    resolved = expanded.resolve()
+    legacy_root = (Path.home() / ".monozukuri").resolve()
+    if resolved == legacy_root or legacy_root in resolved.parents:
+        raise CadValidationError(f"out_dir must not point inside legacy ~/.monozukuri: {raw_str!r}")
+    return resolved
+
+
+def _safe_child_path(base_dir: Path, *parts: str) -> Path:
+    cur = base_dir
+    for part in parts:
+        cur = cur / part
+        if cur.is_symlink():
+            raise CadValidationError(f"output path component must not be a symlink: {cur}")
+    resolved = cur.resolve()
+    if not resolved.is_relative_to(base_dir):
+        raise CadValidationError(f"output path escapes out_dir: {cur}")
+    return cur
+
+
+def _align_for_print(solid: Any, print_up: Optional[Vec3]) -> Any:
+    b3d = _b3d()
+    up = print_up if print_up is not None else (0.0, 0.0, 1.0)
+    z_axis: Vec3 = (0.0, 0.0, 1.0)
+    dot = max(-1.0, min(1.0, _vec_dot(up, z_axis)))
+    aligned = solid
+    if dot < -1.0 + 1e-9:
+        aligned = solid.rotate(b3d.Axis.X, 180.0)
+    elif dot < 1.0 - 1e-9:
+        rot_axis = _vec_unit(_vec_cross(up, z_axis))
+        angle_deg = math.degrees(math.acos(dot))
+        aligned = solid.rotate(b3d.Axis((0.0, 0.0, 0.0), rot_axis), angle_deg)
+    bb = aligned.bounding_box()
+    return aligned.moved(b3d.Pos(0.0, 0.0, -float(bb.min.Z)))
+
+
+def _hex_to_rgba(color: Optional[str], role: str) -> List[int]:
+    if color is not None and COLOR_HEX_RE.match(color):
+        return [int(color[1:3], 16), int(color[3:5], 16), int(color[5:7], 16), 255]
+    if role == "cots":
+        return [110, 115, 120, 255]
+    return [140, 175, 210, 255]
+
+
+def _extract_2d_coords(item: Any) -> List[Tuple[float, float]]:
+    if hasattr(item, "exterior"):
+        return [(float(x), float(y)) for x, y, *_ in item.exterior.coords]
+    if hasattr(item, "coords"):
+        return [(float(x), float(y)) for x, y, *_ in item.coords]
+    if hasattr(item, "outer_wire"):
+        item = item.outer_wire()
+    if hasattr(item, "edges") and callable(item.edges):
+        edges = list(item.order_edges()) if hasattr(item, "order_edges") and callable(item.order_edges) else list(item.edges())
+        if not edges:
+            return []
+
+        def _pt2(vec: Any) -> Tuple[float, float]:
+            return (float(vec.X), float(vec.Y))
+
+        def _dist2(a: Tuple[float, float], b: Tuple[float, float]) -> float:
+            return (a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2
+
+        pts: List[Tuple[float, float]] = []
+        for idx, edge in enumerate(edges):
+            p0 = _pt2(edge.position_at(0.0))
+            p1 = _pt2(edge.position_at(1.0))
+            reverse = False
+            if idx == 0 and len(edges) > 1:
+                n0 = _pt2(edges[1].position_at(0.0))
+                n1 = _pt2(edges[1].position_at(1.0))
+                d_start = min(_dist2(p0, n0), _dist2(p0, n1))
+                d_end = min(_dist2(p1, n0), _dist2(p1, n1))
+                reverse = d_start < d_end
+            elif idx > 0:
+                prev_end = pts[-1]
+                reverse = _dist2(prev_end, p1) < _dist2(prev_end, p0)
+
+            length = float(getattr(edge, "length", 1.0))
+            samples = max(4, min(128, int(math.ceil(length / 0.5))))
+            start_i = 0 if idx == 0 else 1
+            for i in range(start_i, samples + 1):
+                u = float(samples - i) / float(samples) if reverse else float(i) / float(samples)
+                pts.append(_pt2(edge.position_at(u)))
+        return pts
+    if isinstance(item, (tuple, list)):
+        pts_list: List[Tuple[float, float]] = []
+        for pt in item:
+            if isinstance(pt, (tuple, list)) and len(pt) >= 2:
+                pts_list.append((_require_finite(pt[0], "wire_x"), _require_finite(pt[1], "wire_y")))
+            elif hasattr(pt, "X") and hasattr(pt, "Y"):
+                pts_list.append((float(pt.X), float(pt.Y)))
+            else:
+                raise CadValidationError(f"unsupported 2D point in wire: {pt!r}")
+        return pts_list
+    raise CadValidationError(f"unsupported 2D wire object: {type(item).__name__}")
+
+
+def _to_shapely_polygon(item: Any, label: str) -> Any:
+    sgeom, _ = _shapely()
+    if isinstance(item, sgeom.Polygon):
+        poly = item
+    else:
+        coords = _extract_2d_coords(item)
+        if len(coords) < 3:
+            raise CadGeometryError(f"{label} must have at least 3 vertices to form a closed polygon")
+        poly = sgeom.Polygon(coords)
+    if poly.is_empty or not poly.is_valid or poly.area <= 1e-8:
+        raise CadGeometryError(f"{label} is empty or not a valid closed polygon")
+    return poly
+
+
+def _to_shapely_linestring(item: Any) -> Any:
+    sgeom, _ = _shapely()
+    if isinstance(item, (sgeom.LineString, sgeom.LinearRing)):
+        return item
+    coords = _extract_2d_coords(item)
+    if len(coords) < 2:
+        raise CadGeometryError("engrave wire must have at least 2 points")
+    return sgeom.LineString(coords)
+
+
+def _coords_to_svg_path(coords: Sequence[Tuple[float, float]], closed: bool) -> str:
+    if not coords:
+        return ""
+    parts = [f"M {coords[0][0]:.4f} {coords[0][1]:.4f}"]
+    for x, y in coords[1:]:
+        parts.append(f"L {x:.4f} {y:.4f}")
+    if closed:
+        parts.append("Z")
+    return " ".join(parts)
+
+
+def _compensate_flat_pattern(
+    fp: FlatPatternEntry,
+    kerf_mode: str,
+) -> Tuple[List[Any], List[Any], List[Any]]:
+    sgeom, sops = _shapely()
+    raw_outers = [_to_shapely_polygon(w, f"{fp.part_key}.outer_wires") for w in fp.outer_wires]
+    if not raw_outers:
+        raise CadGeometryError(f"flat pattern {fp.part_key!r} must have at least one outer_wire")
+    raw_inners = [_to_shapely_polygon(w, f"{fp.part_key}.inner_wires") for w in fp.inner_wires]
+    engraves = [_to_shapely_linestring(w) for w in fp.engrave_wires]
+
+    if kerf_mode == "precompensated" and fp.kerf_mm > BOUNDARY_EPS:
+        half_k = fp.kerf_mm / 2.0
+        comp_outers: List[Any] = []
+        for poly in raw_outers:
+            buf = poly.buffer(half_k, join_style=2, mitre_limit=5.0)
+            if buf.is_empty or not buf.is_valid or buf.area <= 1e-8:
+                raise CadGeometryError(f"kerf outer offset failed for {fp.part_key!r}")
+            if isinstance(buf, sgeom.Polygon):
+                comp_outers.append(buf)
+            elif hasattr(buf, "geoms"):
+                comp_outers.extend(g for g in buf.geoms if isinstance(g, sgeom.Polygon) and g.area > 1e-8)
+            else:
+                raise CadGeometryError(f"kerf outer offset produced non-polygon for {fp.part_key!r}")
+        outer_union = sops.unary_union(comp_outers)
+        comp_inners: List[Any] = []
+        for hole in raw_inners:
+            buf = hole.buffer(-half_k, join_style=2, mitre_limit=5.0)
+            if buf.is_empty or not buf.is_valid or buf.area <= 1e-8:
+                raise CadGeometryError(
+                    f"kerf_hole_collapsed: inner hole in {fp.part_key!r} vanished after -{half_k:.3f} mm offset"
+                )
+            sub_holes = [buf] if isinstance(buf, sgeom.Polygon) else [
+                g for g in getattr(buf, "geoms", ()) if isinstance(g, sgeom.Polygon) and g.area > 1e-8
+            ]
+            if not sub_holes:
+                raise CadGeometryError(f"kerf_hole_collapsed: inner hole in {fp.part_key!r} vanished")
+            for sh in sub_holes:
+                if sh.difference(outer_union).area > 1e-6:
+                    raise CadGeometryError(
+                        f"kerf_hole_escapes_outer: inner hole in {fp.part_key!r} escapes outer contour"
+                    )
+                comp_inners.append(sh)
+        return comp_outers, comp_inners, engraves
+
+    return raw_outers, raw_inners, engraves
+
+
+def _render_flat_pattern_svg(
+    fp: FlatPatternEntry,
+    outers: Sequence[Any],
+    inners: Sequence[Any],
+    engraves: Sequence[Any],
+    kerf_mode: str,
+) -> Tuple[str, List[float]]:
+    all_geoms = list(outers) + list(inners) + list(engraves)
+    min_x = min(float(g.bounds[0]) for g in all_geoms)
+    min_y = min(float(g.bounds[1]) for g in all_geoms)
+    max_x = max(float(g.bounds[2]) for g in all_geoms)
+    max_y = max(float(g.bounds[3]) for g in all_geoms)
+    w_mm = max(1e-3, max_x - min_x)
+    h_mm = max(1e-3, max_y - min_y)
+
+    meta_payload = json.dumps(
+        {
+            "part_key": fp.part_key,
+            "process": fp.process,
+            "kerf_mode": kerf_mode,
+            "kerf_applied_in_cad": bool(kerf_mode == "precompensated" and fp.kerf_mm > BOUNDARY_EPS),
+            "kerf_mm": fp.kerf_mm,
+            "slot_fit_mm": fp.slot_fit_mm,
+        },
+        sort_keys=True,
+    )
+
+    lines: List[str] = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        (
+            f'<svg xmlns="http://www.w3.org/2000/svg" '
+            f'width="{w_mm:.4f}mm" height="{h_mm:.4f}mm" '
+            f'viewBox="{min_x:.4f} {min_y:.4f} {w_mm:.4f} {h_mm:.4f}">'
+        ),
+        f"  <metadata>{_xml_escape(meta_payload)}</metadata>",
+        '  <g id="CUT_OUTER" fill="none" stroke="#0000ff" stroke-width="0.1">',
+    ]
+    for poly in outers:
+        d_attr = _coords_to_svg_path([(float(x), float(y)) for x, y, *_ in poly.exterior.coords], closed=True)
+        lines.append(f'    <path d="{d_attr}" />')
+    lines.append("  </g>")
+    lines.append('  <g id="CUT_INNER" fill="none" stroke="#ff0000" stroke-width="0.1">')
+    for poly in inners:
+        d_attr = _coords_to_svg_path([(float(x), float(y)) for x, y, *_ in poly.exterior.coords], closed=True)
+        lines.append(f'    <path d="{d_attr}" />')
+    lines.append("  </g>")
+    lines.append('  <g id="ENGRAVE" fill="none" stroke="#00aa00" stroke-width="0.1">')
+    for ls in engraves:
+        d_attr = _coords_to_svg_path([(float(x), float(y)) for x, y, *_ in ls.coords], closed=False)
+        lines.append(f'    <path d="{d_attr}" />')
+    lines.append("  </g>")
+    lines.append("</svg>")
+    return "\n".join(lines) + "\n", [round(w_mm, 6), round(h_mm, 6), round(fp.thickness_mm, 6)]
+
+
+def export_free_formats(
+    parts: Sequence[PartEntry],
+    out_dir: Union[Path, str],
+    *,
+    formats: Sequence[str] = ("3mf", "stl", "glb"),
+    flat_patterns: Optional[Sequence[FlatPatternEntry]] = None,
+    kerf_mode: str = "slicer_lightburn",
+    include_cots: bool = False,
+    version: str = "v01",
+    mesh_tol_mm: float = 0.02,
+    mesh_angular_rad: float = 0.1,
+) -> Dict[str, object]:
+    """Export Free-tier fabrication and preview files (3MF, STL, GLB, SVG) with print_up alignment and safety guards."""
+    if not isinstance(formats, (tuple, list, set, frozenset)) or len(formats) == 0:
+        raise CadValidationError("formats must be a non-empty sequence of format names")
+    fmt_list: List[str] = []
+    for raw_fmt in formats:
+        if type(raw_fmt) is not str or not raw_fmt.strip():
+            raise CadValidationError(f"format name must be a non-empty string, got {raw_fmt!r}")
+        f_norm = raw_fmt.strip().lower()
+        if f_norm not in FREE_EXPORT_FORMATS:
+            raise CadTierError(
+                f"export format {raw_fmt!r} requires Pro tier (Free tier supports only {sorted(FREE_EXPORT_FORMATS)})"
+            )
+        if f_norm not in fmt_list:
+            fmt_list.append(f_norm)
+
+    if type(kerf_mode) is not str or kerf_mode not in KERF_MODES:
+        raise CadValidationError(f"kerf_mode must be one of {sorted(KERF_MODES)}, got {kerf_mode!r}")
+    _require_bool(include_cots, "include_cots")
+    _require_nonempty_str(version, "version")
+    tol_mm = _require_pos(mesh_tol_mm, "mesh_tol_mm")
+    ang_rad = _require_pos(mesh_angular_rad, "mesh_angular_rad")
+
+    if not isinstance(parts, (tuple, list)):
+        raise CadValidationError("parts must be a sequence of PartEntry")
+    part_map: Dict[str, PartEntry] = {}
+    for entry in parts:
+        if not isinstance(entry, PartEntry):
+            raise CadValidationError(f"parts entry must be PartEntry, got {type(entry).__name__}")
+        if entry.key in part_map:
+            raise CadValidationError(f"duplicate part key: {entry.key!r}")
+        part_map[entry.key] = entry
+
+    fp_list: List[FlatPatternEntry] = []
+    if flat_patterns is not None:
+        if not isinstance(flat_patterns, (tuple, list)):
+            raise CadValidationError("flat_patterns must be a sequence of FlatPatternEntry")
+        seen_fp = set()
+        for fp in flat_patterns:
+            if not isinstance(fp, FlatPatternEntry):
+                raise CadValidationError(f"flat_patterns entry must be FlatPatternEntry, got {type(fp).__name__}")
+            if fp.part_key in seen_fp:
+                raise CadValidationError(f"duplicate flat_patterns part_key: {fp.part_key!r}")
+            seen_fp.add(fp.part_key)
+            fp_list.append(fp)
+
+    base_dir = _validate_out_dir(out_dir)
+
+    print_targets = [
+        entry
+        for entry in parts
+        if (entry.role == "manufactured" and entry.process in PRINT_PROCESSES)
+        or (include_cots and entry.role == "cots")
+    ]
+    if ("3mf" in fmt_list or "stl" in fmt_list) and print_targets:
+        _safe_child_path(base_dir, "mfg", "print")
+        for entry in print_targets:
+            if "3mf" in fmt_list:
+                _safe_child_path(base_dir, "mfg", "print", f"{entry.key}.3mf")
+            if "stl" in fmt_list:
+                _safe_child_path(base_dir, "mfg", "print", f"{entry.key}.stl")
+    if "glb" in fmt_list and parts:
+        _safe_child_path(base_dir, "model.glb")
+    if "svg" in fmt_list and any(fp.process in CUT2D_PROCESSES for fp in fp_list):
+        _safe_child_path(base_dir, "mfg", "cut2d")
+        for fp in fp_list:
+            if fp.process in CUT2D_PROCESSES:
+                _safe_child_path(base_dir, "mfg", "cut2d", f"{fp.part_key}.svg")
+
+    svg_prepared: List[Tuple[FlatPatternEntry, str, List[float]]] = []
+    if "svg" in fmt_list:
+        for fp in fp_list:
+            if fp.process not in CUT2D_PROCESSES:
+                continue
+            linked_part = part_map.get(fp.part_key)
+            if fp.laser_safe is False or (linked_part is not None and linked_part.laser_safe is False):
+                raise CadSafetyError(
+                    f"laser_safe is False for part {fp.part_key!r}; refusing to export 2D laser SVG"
+                )
+            outers, inners, engraves = _compensate_flat_pattern(fp, kerf_mode)
+            svg_text, extents = _render_flat_pattern_svg(fp, outers, inners, engraves, kerf_mode)
+            svg_prepared.append((fp, svg_text, extents))
+
+    files_out: List[Dict[str, object]] = []
+    warnings_out: List[str] = []
+
+    if ("3mf" in fmt_list or "stl" in fmt_list) and print_targets:
+        b3d = _b3d()
+        print_dir = _safe_child_path(base_dir, "mfg", "print")
+        print_dir.mkdir(parents=True, exist_ok=True)
+        for entry in print_targets:
+            aligned = _align_for_print(entry.solid, entry.print_up)
+            bb = aligned.bounding_box()
+            extents = [round(float(bb.size.X), 6), round(float(bb.size.Y), 6), round(float(bb.size.Z), 6)]
+            if "3mf" in fmt_list:
+                out_3mf = _safe_child_path(base_dir, "mfg", "print", f"{entry.key}.3mf")
+                mesher = b3d.Mesher(unit=b3d.Unit.MM)
+                mesher.add_shape(aligned)
+                mesher.write(str(out_3mf))
+                files_out.append(
+                    {
+                        "format": "3mf",
+                        "part_key": entry.key,
+                        "path": str(out_3mf),
+                        "size_bytes": out_3mf.stat().st_size,
+                        "extents_mm": extents,
+                    }
+                )
+            if "stl" in fmt_list:
+                out_stl = _safe_child_path(base_dir, "mfg", "print", f"{entry.key}.stl")
+                b3d.export_stl(
+                    aligned,
+                    str(out_stl),
+                    tolerance=tol_mm,
+                    angular_tolerance=ang_rad,
+                    ascii_format=False,
+                )
+                files_out.append(
+                    {
+                        "format": "stl",
+                        "part_key": entry.key,
+                        "path": str(out_stl),
+                        "size_bytes": out_stl.stat().st_size,
+                        "extents_mm": extents,
+                    }
+                )
+
+    if "glb" in fmt_list and parts:
+        trimesh = _trimesh()
+        scene = trimesh.Scene()
+        all_min = [float("inf"), float("inf"), float("inf")]
+        all_max = [float("-inf"), float("-inf"), float("-inf")]
+        for entry in parts:
+            verts_raw, tris_raw = entry.solid.tessellate(tolerance=tol_mm, angular_tolerance=ang_rad)
+            verts = [[float(v.X), float(v.Y), float(v.Z)] for v in verts_raw]
+            faces = [[int(t[0]), int(t[1]), int(t[2])] for t in tris_raw]
+            mesh = trimesh.Trimesh(vertices=verts, faces=faces, process=False)
+            rgba = _hex_to_rgba(entry.color, entry.role)
+            mesh.visual.face_colors = [rgba] * len(faces)
+            scene.add_geometry(mesh, node_name=entry.key, geom_name=entry.key)
+            bb = entry.solid.bounding_box()
+            all_min = [min(all_min[0], float(bb.min.X)), min(all_min[1], float(bb.min.Y)), min(all_min[2], float(bb.min.Z))]
+            all_max = [max(all_max[0], float(bb.max.X)), max(all_max[1], float(bb.max.Y)), max(all_max[2], float(bb.max.Z))]
+        base_dir.mkdir(parents=True, exist_ok=True)
+        out_glb = _safe_child_path(base_dir, "model.glb")
+        glb_bytes = scene.export(file_type="glb")
+        out_glb.write_bytes(glb_bytes)
+        files_out.append(
+            {
+                "format": "glb",
+                "part_key": "__assembly__",
+                "path": str(out_glb),
+                "size_bytes": out_glb.stat().st_size,
+                "extents_mm": [
+                    round(all_max[0] - all_min[0], 6),
+                    round(all_max[1] - all_min[1], 6),
+                    round(all_max[2] - all_min[2], 6),
+                ],
+            }
+        )
+
+    if "svg" in fmt_list and svg_prepared:
+        cut_dir = _safe_child_path(base_dir, "mfg", "cut2d")
+        cut_dir.mkdir(parents=True, exist_ok=True)
+        for fp, svg_text, extents in svg_prepared:
+            out_svg = _safe_child_path(base_dir, "mfg", "cut2d", f"{fp.part_key}.svg")
+            out_svg.write_text(svg_text, encoding="utf-8")
+            files_out.append(
+                {
+                    "format": "svg",
+                    "part_key": fp.part_key,
+                    "path": str(out_svg),
+                    "size_bytes": out_svg.stat().st_size,
+                    "extents_mm": extents,
+                }
+            )
+
+    return {
+        "tier": "free",
+        "version": version,
+        "kerf_mode": kerf_mode,
+        "files": files_out,
+        "warnings": warnings_out,
+    }
