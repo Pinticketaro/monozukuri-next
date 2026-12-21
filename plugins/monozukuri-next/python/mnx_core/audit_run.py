@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import os
@@ -12,6 +13,8 @@ from .audit_manifest import (
     VALID_PROCESSES,
     AuditContext,
     AuditManifestError,
+    _native_envelope,
+    _native_fab,
     build_audit_context_from_manifest,
     build_audit_context_from_native,
     load_audit_manifest,
@@ -131,8 +134,33 @@ def _detect_native(target: Path, version: Optional[str], process: str) -> AuditT
         project_doc = {**project_doc, "processes": [process]}
     spec_path = target / "design" / f"spec_{chosen}.json"
     spec_doc = _read_json(spec_path, "spec") if spec_path.is_file() else None
+    merged_manifest = target / "out" / chosen / AUDIT_MANIFEST_NAME
     try:
-        context = build_audit_context_from_native(project_doc, params_doc, spec_doc)
+        if merged_manifest.is_file():
+            doc = load_audit_manifest(merged_manifest)
+            if process != "auto":
+                raw_parts = doc.get("parts")
+                updated_parts = (
+                    {
+                        k: ({**v, "process": process} if isinstance(v, Mapping) and v.get("role", "manufactured") == "manufactured" else v)
+                        for k, v in raw_parts.items()
+                    }
+                    if isinstance(raw_parts, Mapping)
+                    else raw_parts
+                )
+                fab, _ = _native_fab(params_doc, None)
+                envelope, _ = _native_envelope(fab, [process])
+                doc = {**doc, "default_process": process, "parts": updated_parts, "envelope_mm": envelope}
+            base_context = build_audit_context_from_manifest(doc)
+            datums = spec_doc.get("datums", {}) if isinstance(spec_doc, Mapping) else {}
+            datum_root = (
+                datums.get("root")
+                if isinstance(datums, Mapping) and isinstance(datums.get("root"), str) and datums.get("root").strip()
+                else None
+            )
+            context = dataclasses.replace(base_context, source_mode="native", datum_root=datum_root)
+        else:
+            context = build_audit_context_from_native(project_doc, params_doc, spec_doc)
     except AuditManifestError as exc:
         raise AuditInputError(f"{target}: {exc}") from None
     # 理由: 新規設計パイプライン（#9）が書き出す組立 STEP の場所（全体仕様書 §7-2 の out/vNN/mfg/step/assembly_vNN.step）。部品別 STEP も同じフォルダにあるので、フォルダごと読むと同じ形が 2 回入る
