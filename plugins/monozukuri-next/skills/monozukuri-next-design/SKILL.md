@@ -79,9 +79,11 @@ Never rely on LLM mental math for motor sizing, GT2 belt center distances, beari
 
 ### Step 3: Scaffold Project & Write Top-Down `build123d` Model
 ```bash
-<python> scripts/scaffold.py --dest "<abs-path>" --title "<title>" --tier <1|2|3> --processes <csv> --lang <ja|en> [--git]
+<python> scripts/scaffold.py --dest "<abs-path>" --title "<title>" --tier <1|2|3> --processes <csv> [--lang <en|ja>] [--expertise <standard|expert>] [--suppliers <csv>] [--slug <slug>] [--git] [--overwrite] [--json]
 ```
-Read `references/build123d-patterns.md` and `references/dfm-rules.md`, then author `params/v01.json` and `model.py`:
+Creates `project.json`, `params/v01.json` (process `fab` entries with `"status": "initial"`), `design/spec_v01.json`, a minimal `model.py` that already builds with `0` blockers, `refs/sources.md`, `docs/decisions.md`, and `measurements/coupons.csv` (header row only). A non-empty `--dest` is refused unless `--overwrite`; an existing `measurements/coupons.csv` is never overwritten. Runs on the host Python (no CAD packages needed).
+
+Read `references/build123d-patterns.md` and `references/dfm-rules.md`, then author `params/v01.json` and `model.py`. Import KiCad / vendor `STEP` files from `refs/` with `import_cots_step` (`build123d-patterns.md` §3-8) so a multi-solid board becomes one part plus a `cots_max` keepout:
 - **Parameters DAG (`params/v01.json`)**: Store COTS max envelopes and `fab` process variables as root nodes; express derived dimensions (`boss_od`, `slot_w`, axial spacers) using `"expr"` formulas (their dependencies come from the expression, so they never carry `depends`). A value picked from a standard series stays a fixed `value` with `depends` and `verified_with`, e.g. `"screw_len": {"value": 12.0, "depends": ["body_d", "wall_t"], "verified_with": {"body_d": 24.0, "wall_t": 4.0}, "status": "standard", ...}`, so `K7-stale` flags it when an upstream value changes. Every item carries `unit`, `status`, `basis`, and `label` (`label_ja` when `ja`).
 - **4-Section `model.py` Rule**:
   1. `Skeleton`: Compute master datums, axes, and Key Characteristics (KCs) from `P`. Zero magic coordinate offsets buried inside parts.
@@ -92,9 +94,15 @@ Read `references/build123d-patterns.md` and `references/dfm-rules.md`, then auth
 ### Step 4: Build, Verify (`K0`–`K12`), and Pair-Resolve Blockers
 Run the unified version builder:
 ```bash
-<python> scripts/build_version.py "<project-dir>" v01
+<python> scripts/build_version.py "<project-dir>" v01 [--tier <auto|free|pro>] [--kerf-mode <slicer_lightburn|precompensated>] [--no-chromium] [--lang <en|ja>] [--json]
 ```
-This single command executes `model.py`, exports `STEP` / `3MF` / `STL` / `SVG` / `DXF` / `GLB`, renders orthographic + auto-KC cross-sections, runs `K0`–`K12` checks into `out/v01/checks_report.json`, and builds the review page.
+This single command evaluates `params/v01.json` (`K7` first), runs `model.py`, and writes into `out/v01/`:
+- `mfg/print/*.3mf|stl` (rotated by `print_up`, grounded at $Z=0$), `mfg/cut2d/*.svg`, `model.glb`, `model_snapshot.py`, and with `--tier pro` (or `auto` when `mnx_pro` is installed) `mfg/step/assembly_v01.step`, per-part `mfg/step/*.step`, `mfg/cut2d/*.dxf` for flat patterns, and `mfg/hole_callouts.json`.
+- `audit_manifest.json`: the merged audit input (`project.json` + `params` + `design/spec_v01.json` + the metadata returned by the paired helpers). A later standalone `run_audit.py <project-dir> --version v01` reads it and reproduces the same summary.
+- `checks_report.json` (`K7` plus the registered `K0`–`K10` checks; Free tier runs `K1`, `K8`, `K9-graph`, `K10-hole` on the in-memory B-rep and reports the Pro checks as `unverified`), `scene.json`, `manifest.json`, and `views/`: `preview.png` (isometric), `plan.png` (third-angle top / front / right), `section_kc_<id>.png` for every declared KC, and `section_<check>_<NNN>.png` for findings (`.svg` instead when Chromium is missing or `--no-chromium`).
+- `docs/bom.csv` and `docs/assembly.md` in the project.
+
+Exit codes: `0` gate passed, `3` at least one blocker (the report is still written; a `params` cycle gives `K7-cycle` and skips the model), `1` input / `model.py` / geometry / environment error (no partial `mfg/` is left), `2` bad arguments. Parts or referenced library materials with `laser_safe: false` stop the build before any laser cut file is written.
 
 - **Two-Track Blocker Resolution (`0 Blockers` before release)**:
   1. **Implementation Bugs (Auto-Repair in Background)**: Non-watertight meshes, invalid B-rep topology (`K8`), missing paired cuts, stale derived expressions (`K7`), or trivial screw length/tip clearance mismatches (`K3`) — fix `model.py` / `params/v01.json` and re-run until resolved.
@@ -106,9 +114,16 @@ This single command executes `model.py`, exports `STEP` / `3MF` / `STL` / `SVG` 
 ### Step 5: Calibration or Supplier Spec Verification
 - **Hybrid / Local-Machine Route**: When self-owned machines are used and critical fits exist, run:
   ```bash
-  <python> scripts/coupons.py "<project-dir>" v01
+  <python> scripts/coupons.py "<project-dir>" v01 [--kinds <csv|none>] [--insert-sizes <csv>] [--slice "<part_keys>:<xmin>,<ymin>,<zmin>:<xmax>,<ymax>,<zmax>[:<slice_id>]"]... [--lang <en|ja>] [--json]
   ```
-  Generates kerf/comb SVGs (laser), fit/insert/overhang STLs (FDM/SLA), or critical **mechanism sub-slices** (e.g., D-shaft hub + 608ZZ pocket test block). Record user caliper measurements in `measurements/coupons.csv`, update `fab` to `"status": "measured"`, and save to `~/.monozukuri-next/library/` via `library.py record`.
+  All files go to `out/coupons/`:
+  - `fdm_insert` (`coupon_fdm_insert_<size>.3mf|stl`, e.g. `m3`, `m2_5`): 5 blind pilot holes at `insert_hole_<size>` $-0.20 \ldots +0.20$ mm, each in a boss with the catalog minimum wall, depth `insert_len_<size>` $+ 1.5$ mm, notch next to hole 1.
+  - `fdm_fit` (`coupon_fdm_fit.3mf|stl`): 5 slots at `clr_fit` $-0.10 \ldots +0.10$ mm per side with a break-off peg, an M3 nut pocket, and a lip / groove step.
+  - `laser_kerf` (`coupon_laser_kerf.svg`, uncompensated mm): comb slots at `sheet_t` $\pm 0.20$ mm in $0.05$ mm steps and a $20 \times 20$ mm kerf square. Refused when a part, flat pattern, or referenced library material has `laser_safe: false`.
+  - `--slice` cuts the given box out of the named parts of `model.py` for a quick partial print (`slice_<slice_id>_<part>.3mf|stl`, rotated by the part's `print_up`, grounded at $Z=0$). Slices without `:<slice_id>` are numbered `sub01`, `sub02`, ...; a box that splits a part writes `__1`, `__2`, ... in descending volume and a warning. An empty box, a span below $1$ mm, or an unknown part key is an error.
+  - Without `--kinds`, the kinds follow `project.json` `processes` (`fdm` / `sla` / `sls` → `fdm_insert`, `fdm_fit`; `laser` → `laser_kerf`), but a run with `--slice` writes only the slices; `--kinds none` skips the standard coupons.
+
+  `out/coupons/coupons_manifest.json` lists the step values (hole / slot number → mm) and `csv_row_templates` (`coupon_id`, `target_kind`, `target_id_hint`, `param_key`, `unit`). `measurements/coupons.csv` is created with the header row only when it is missing and is never rewritten. Have the user fill one row per parameter with three samples in `m1`, `m2`, `m3` (`adopted_value` may stay blank: the mean is used), then run `library.py record --coupons-csv measurements/coupons.csv`, `library.py snapshot-fab --machine <id> [--material <id>] --out <file>`, copy the entries into `fab` of the next `params/vNN.json` (keep `critical_fit`), and rebuild. Exit codes: `0` done, `1` error, `2` bad arguments.
 - **Full-Fabless Route**: Skip local coupons; verify that every critical clearance and minimum feature uses the target supplier's published table (`"status": "supplier"`, e.g., MISUMI meviy / JLCCNC / JLC3DP / SendCutSend) or `JIS`/`ISO` standards (`"status": "standard"`), and document worst-case tolerance stack-ups in `docs/decisions.md`.
 
 ### Step 6: Hand Off to Review Skill

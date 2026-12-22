@@ -49,6 +49,7 @@ from mnx_core.catalog import (
     get_standard_gt2_belt_teeth,
     list_catalog_items,
 )
+from mnx_core.pipeline import ImportedCotsStep, import_cots_step
 
 _pro_cad: Any
 try:
@@ -98,6 +99,7 @@ __all__ = [
     "FlatPatternEntry",
     "HOLE_CALLOUT_KINDS",
     "HoleCallout",
+    "ImportedCotsStep",
     "IoCutoutResult",
     "JointEntry",
     "Keepout",
@@ -119,6 +121,7 @@ __all__ = [
     "get_fastener_spec",
     "get_standard_gt2_belt_teeth",
     "gt2_pulley",
+    "import_cots_step",
     "io_cutout_pair",
     "lip_groove_pair",
     "list_catalog_items",

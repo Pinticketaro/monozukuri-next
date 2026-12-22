@@ -185,11 +185,17 @@ While `mnx_synth` handles tightly coupled multi-parameter solvers (e.g., 6-DOF r
 
 ### 4.1 How `monozukuri-next-audit` reads this file
 
-`run_audit.py` on a native project builds its audit context from `project.json`, `params/vNN.json` and this file. It reads only these keys; the rest (`flows.energy`, `datums.dfc`, notes) is design record and is not checked:
+**Merged manifest first.** `build_version.py <project-dir> vNN` merges `project.json`, `params/vNN.json`, this file and the metadata returned by the paired helpers in `model.py` (`parts`, `keepouts`, `joints`, `fasteners`, `external_interfaces`) into `out/vNN/audit_manifest.json`. When that file exists, `run_audit.py <project-dir> --version vNN` builds its audit context from it (taking only `datums.root` from this file), so a standalone audit gives the same summary as the build. Re-run `build_version.py` after editing this file; until then the audit uses the previous merge. Merge rules for keys written here:
+- `datums.resting_plane_z`: absent → `0.0` (the bottom face; a screw head below it is a `K3-protrusion` blocker), a number → that plane, `null` → no protrusion check. `datums.has_feet` (default `false`) is copied as is.
+- Every part gets an explicit `is_pcb` (`false` unless set), so `K6` is not `unverified` in products without a board. `parts.<key>` here overrides the flags returned by `model.py`; a key with no solid in `model.py`, a different `role` / `process`, or an unknown flag is an error.
+- Entries of `joints_and_drives`, `external_interfaces` and `fasteners` with the same `id` as a helper's metadata are merged: keys given on one side only are added, keys on both sides must agree (numbers within `1e-5` mm, `"kind": "unspecified"` gives way to a concrete kind), and a real disagreement is an error.
+- `flows.material`, `flows.signal_and_io.homing`, `actuators`, `overlap_ok`, `assembly_sequence` and `kcs` are copied.
+
+**Without a merged manifest** (before the first build, or a project without `model.py` output), `run_audit.py` builds its audit context from `project.json`, `params/vNN.json` and this file. It reads only these keys; the rest (`flows.energy`, `datums.dfc`, notes) is design record and is not checked:
 - `tier` (when absent, `tier` of `project.json`), `flows.material` (the payload: `payload` of `"none"`, `"null"`, `"n/a"` or `"-"` means no named payload), `flows.signal_and_io.homing`, `flows.signal_and_io.external_interfaces`, `datums.root` (the `K4` datum and the main component of `K9-graph`) and `joints_and_drives`.
 - `parts`, `overlap_ok`, `actuators`, `keepouts`, `fasteners`, `assembly_sequence` and `kcs`, in the same shape as the keys of `audit_manifest.json` (`../../monozukuri-next-audit/SKILL.md`).
 
-Shorthands that only this file accepts:
+Shorthands that only this file accepts (in both paths):
 - `external_interfaces`: `dir`, `plug_w`, `plug_h` and `tongue_depth` stand for `direction`, `plug_w_mm`, `plug_h_mm` and `tongue_depth_mm` (giving both names is an error). `kind` defaults to `"unspecified"`.
 - `joints_and_drives`: `id` defaults to `joint_01`, `joint_02`, ... in list order. `center_yz`, `center_xz` or `center_xy` (2 numbers) set those two coordinates of `origin_mm` and leave the third at `0`; give at most one of them, and not with `origin_mm`. An `axis` of `"x"`, `"y"` or `"z"` is accepted.
 - `requires_service_cover` is not written here. Without `parts`, it is true when `assembly_sequence` names 2 or more parts other than fastener parts; with `parts`, it is true when 2 or more parts are neither reference nor fastener parts.
@@ -197,4 +203,4 @@ Shorthands that only this file accepts:
 
 Some checks look at whether a key is present at all: an absent `joints_and_drives` makes `K9-rot` and `K10-sweep` `unverified` (`joints_and_drives: []` declares that there are none; for `K9-rot`, only when no rotary actuator is listed), and an absent `assembly_sequence` with 2 or more parts makes `K5` a blocker (`sequence_missing`). `K3` stays `unverified` until `fasteners` lists at least one fastener.
 
-Not expressible in this file (always the default in a native audit): `resting_plane_z` (unset, so `K3-protrusion` is `unverified` (`resting_plane_not_declared`) for every fastener with a `fastener_part` or `head_z_min_mm`; a fastener with neither is not measured and gives no finding), `has_feet` (`false`), an explicit `requires_service_cover`, and `fab_overrides.contact_tol_mm` (`0.15`) / `sweep_clearance_min_mm` (`2.5`). To audit with those values, audit the exported STEP with an `audit_manifest.json` instead.
+Only the merged manifest carries `datums.resting_plane_z` and `datums.has_feet`. Without it, `resting_plane_z` is unset (so `K3-protrusion` is `unverified` (`resting_plane_not_declared`) for every fastener with a `fastener_part` or `head_z_min_mm`; a fastener with neither is not measured and gives no finding) and `has_feet` is `false`. In both paths an explicit `requires_service_cover` and `fab_overrides.contact_tol_mm` (`0.15`) / `sweep_clearance_min_mm` (`2.5`) keep their defaults; to audit with other values, audit the exported STEP with a hand-written `audit_manifest.json` instead.

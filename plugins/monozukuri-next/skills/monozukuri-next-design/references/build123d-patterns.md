@@ -12,9 +12,9 @@ Never scatter hardcoded numeric offsets (`+ 8.0`, `- 3.2`) across individual par
 from types import SimpleNamespace
 from build123d import *
 from mnx_cad import (
-    PartEntry, Keepout, catalog_part, extrusion_frame, gt2_pulley,
+    AssemblyResult, PartEntry, Keepout, catalog_part, extrusion_frame, gt2_pulley,
     fastener_pair, shaft_hub_pair, bearing_seat_pair, io_cutout_pair,
-    tab_slot_pair, lip_groove_pair,
+    tab_slot_pair, lip_groove_pair, import_cots_step,
 )
 
 def build_project(prm) -> dict:
@@ -45,12 +45,15 @@ def build_project(prm) -> dict:
     # =========================================================================
     # 4. ASSEMBLY JOINTS & PART METADATA
     # =========================================================================
-    return {
-        "skeleton": skel,
-        "parts": [...],       # List[PartEntry]
-        "keepouts": [...],    # List[Keepout] (evaluated in K2 / K10, toggleable in viewer)
-        "flat_patterns": {},  # part_key -> 2D Sketch/Compound for laser / sheet-metal DXF/SVG
-    }
+    return AssemblyResult(            # a dict with the same keys is also accepted
+        skeleton=skel,
+        parts=(...),                  # PartEntry: one connected solid each, role / process / print_up / audit_flags
+        keepouts=(...),               # Keepout from the helpers (K2 / K2-io / K10), see §3-9
+        joints=(...),                 # JointEntry from shaft_hub_pair / bearing_seat_pair
+        fasteners=(...),              # res.fastener_meta from fastener_pair (K3)
+        external_interfaces=(...),    # res.interface_meta from io_cutout_pair (K0)
+        flat_patterns=(...),          # FlatPatternEntry for laser / cnc_2d / sheet-metal SVG and DXF
+    )
 ```
 
 ---
@@ -92,6 +95,15 @@ res = fastener_pair(
 # Returns FastenerPairResult(part_through, part_target, hw_solid, tool_keepout, hole_callouts, fastener_meta)
 ```
 - Automatically prevents bottoming out (`K3`), checks recess wall thickness, checks $Z < 0$ base protrusion, and emits an outward driver/wrench access cylinder (`res.tool_keepout`) plus `K3` metadata (`res.fastener_meta`).
+- **Support-free bridge counterbore (FDM part printed face-down)**: When the head side of `part_through` lies on the bed (e.g. a lid with `print_up=(0, 0, -1)`), a plain counterbore floor is a ring overhang hanging in the air. Use `recess="bridge_counterbore"` with `bridge_layer_height_mm=P.layer_h` (default `0.20`): the head still seats at $z = h_{cb}$ (same effective clamped thickness as `"counterbore"`), and above the seat two layers are cut — first a slot of the clearance-hole width across the counterbore along local X, then a clearance-hole square — so each layer bridges straight between solid edges. The remaining wall must satisfy $T_1 - (h_{cb} + 2 h_{\text{layer}}) \ge \max(1.2, 0.4 d)$ or the helper raises `recess_breakthrough`. Run `synthesize.py fastener_beam` with the same `recess` and `bridge_layer_height_mm` so the solver's screw length and wall check match the CAD:
+  ```python
+  res = fastener_pair(case_top, case_bottom, Location((x, y, skel.top_z), (0, 180, 0)), "M3", P.lid_screw_len,
+                      through_thickness_mm=skel.top_z - skel.split_z, target_kind="insert",
+                      recess="bridge_counterbore", bridge_layer_height_mm=P.layer_h, fab=P,
+                      fastener_id="f_lid_1", fastener_part_key="m3_lid_1",
+                      through_part_key="case_top", target_part_key="case_bottom",
+                      target_material_category="thermoplastic", resting_plane_z=0.0)
+  ```
 - **CNC / Sheet-Metal Tap Drill & Callout Generation**: When `target_kind="tapped"` on CNC or sheet-metal parts, cut the B-rep solid at the exact **JIS tap pilot drill diameter** (e.g., `2.5 mm` for M3, `3.3 mm` for M4) rather than nominal thread diameter so automatic supplier recognition (e.g., MISUMI meviy) succeeds, and auto-record `HoleCallout` entries in `res.hole_callouts` for `hole_callouts.json` and tolerance `PDF` sheets.
 
 ### 3-2. `shaft_hub_pair`
@@ -162,6 +174,45 @@ lower_shell, upper_shell = lip_groove_pair(
 )
 ```
 - Eliminates plain flat-butt split seams that show unsightly gaps or lateral shift on enclosures.
+
+### 3-8. `import_cots_step` (KiCad Board & Vendor STEP as One Part)
+A KiCad board `STEP` holds dozens of solids (board, every SMD body, connectors). Loaded raw, each becomes its own part key, giving self-interference blockers and losing `K6` attributes. Load it with `import_cots_step`, which always returns one connected solid plus an envelope keepout:
+```python
+pcb = import_cots_step(
+    "refs/main_pcb.step",          # relative to the project; paths outside the project or under ~/.monozukuri are refused
+    part_key="main_pcb",
+    loc=Pos(skel.pcb_x, skel.pcb_y, skel.pcb_z),
+    mode="largest_solid",          # "largest_solid" (board only, default) | "fuse" (touching solids) | "aabb" (one box)
+    scale_to_mm=1.0,
+    keepout_margin_mm=0.0,
+    exclude_parts=("m3_pcb_1", "m3_pcb_2", "m3_pcb_3", "m3_pcb_4"),  # parts allowed inside the envelope
+)
+# Returns ImportedCotsStep(part_key, solid, envelope_keepout, source_solid_count, aabb_min_mm, aabb_max_mm)
+PartEntry("main_pcb", pcb.solid, role="cots", material_category="other",
+          audit_flags={"is_pcb": True, "board_bottom_normal": [0, 0, -1], "tht_lead_mm": P.pcb_tht_lead,
+                       "pcb_exclude_parts": [*spacer_keys, "m3_pcb_1", "m3_pcb_2", "m3_pcb_3", "m3_pcb_4"]})
+```
+- `"largest_solid"` keeps the board plate as the part, so `K6` sweeps the THT lead slab under the board only (not under an overhanging connector), while `pcb.envelope_keepout` (`kind="cots_max"`, a box whose `origin_mm` is the centre of all solids) lets `K2` catch any case wall hitting a tall component. Put screws and anything mounted on the board in `exclude_parts`.
+- `pcb_exclude_parts` removes whole parts from `K6`. Never list the enclosure there: the floor and every wall would go unchecked. Stand the board on separate COTS spacers or standoffs taller than `tht_lead_mm` (e.g. `2.0` mm nylon spacers over printed bosses, with `fastener_pair(..., through_thickness_mm=P.pcb_t + spacer_h)` and the synth request `through_parts_mm: [pcb_t, spacer_h]`), list only those spacers and the board screws, and add each spacer to `assembly_sequence` before the board.
+- `"fuse"` refuses solids that stay disconnected after the boolean (`PipelineGeometryError`); use `"largest_solid"` or `"aabb"` for those.
+- Place mating features (screw holes, `io_cutout_pair` port face) from the same skeleton values used for `loc`, not from measurements of the imported shape.
+
+### 3-9. Returning Audit Metadata (Helpers → `audit_manifest.json`)
+`build_version.py` merges what `build_project` returns with `design/spec_vNN.json`, so return every result object a helper gives you instead of re-typing it in the spec:
+- `fastener_pair` → `res.fastener_meta` in `fasteners`, `res.tool_keepout` in `keepouts`, `res.hw_solid` as a `PartEntry(role="cots", material_category="steel")` with the same `fastener_part_key`.
+- `io_cutout_pair` → `res.interface_meta` in `external_interfaces`, `res.plug_keepout` in `keepouts`.
+- `import_cots_step` → `pcb.envelope_keepout` in `keepouts`; board flags in `PartEntry.audit_flags` (only `audit_manifest.json` part keys are accepted).
+- `shaft_hub_pair` / `bearing_seat_pair` → their `JointEntry` in `joints`.
+- A tool path that is only used before a later part goes on (PCB screws driven before the lid) is blocked by that later part in `K2`. Declare the order on the keepout instead of moving parts:
+  ```python
+  def installed_before(ko, later_part):
+      excl = (*ko.exclude_parts, later_part)
+      return Keepout(id=ko.id, kind=ko.kind, parent_part=ko.parent_part, exclude_parts=excl,
+                     solid=ko.solid, spec={**dict(ko.spec), "exclude_parts": list(excl)})
+
+  keepouts = (*lid_tool_keepouts, *(installed_before(k, "case_top") for k in pcb_tool_keepouts))
+  ```
+  Keep `assembly_sequence` in `design/spec_vNN.json` in the same order (the PCB step before the `case_top` step).
 
 ---
 

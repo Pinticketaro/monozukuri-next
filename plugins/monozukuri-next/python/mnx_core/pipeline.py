@@ -26,19 +26,24 @@ from . import env_setup
 from . import section_render as sr
 from .audit_run import AUDIT_MANIFEST_NAME, REPORT_NAME, pro_tier_findings
 from .cad import (
-    FREE_EXPORT_FORMATS,
     KERF_MODES,
     CadError,
     CadGeometryError,
     CadSafetyError,
     CadValidationError,
+    FlatPatternEntry,
     Keepout,
+    _align_for_print,
+    _compensate_flat_pattern,
+    _render_flat_pattern_svg,
     _validate_part_key,
+    _validate_vec3 as _cad_validate_vec3,
     export_free_formats,
     normalize_project_output,
 )
+from .catalog import CatalogNotFoundError, get_fastener_spec
 from .checks_report import PRO_CHECK_IDS, assemble_checks_report, list_checkers
-from .library_store import COUPON_CSV_HEADERS
+from .library_store import COUPON_CSV_HEADERS, LibraryError, load_record
 from .params_dag import (
     LIBRARY_ID_RE,
     UNCERTAIN_STATUSES,
@@ -56,10 +61,12 @@ from .params_dag import (
     load_params_doc,
     validate_params_doc,
 )
-from .safe_expr import is_finite_real
+from .safe_expr import IDENTIFIER_RE, is_finite_real
 
 __all__ = [
+    "COUPON_KINDS",
     "BuildVersionResult",
+    "CouponGenResult",
     "ImportedCotsStep",
     "PipelineError",
     "PipelineExecutionError",
@@ -67,7 +74,9 @@ __all__ = [
     "PipelineTierError",
     "PipelineValidationError",
     "ScaffoldResult",
+    "SliceSpec",
     "build_project_version",
+    "generate_project_coupons",
     "import_cots_step",
     "merge_native_audit_manifest",
     "render_assembly_views",
@@ -86,6 +95,24 @@ LANG_CHOICES = frozenset({"en", "ja"})
 EXPERTISE_CHOICES = frozenset({"standard", "expert"})
 TIER_CHOICES = frozenset({"auto", "free", "pro"})
 COTS_MODES = frozenset({"largest_solid", "fuse", "aabb"})
+COUPON_KINDS: Tuple[str, ...] = ("fdm_insert", "fdm_fit", "laser_kerf")
+FDM_COUPON_PROCESSES = frozenset({"fdm", "sla", "sls"})
+SLICE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,31}\Z")
+SLICE_MIN_BBOX_SPAN_MM = 1.0
+SLICE_MIN_COMPONENT_VOLUME_MM3 = 1e-3
+INSERT_DELTAS_MM: Tuple[float, ...] = (-0.20, -0.10, 0.00, 0.10, 0.20)
+FIT_DELTAS_MM: Tuple[float, ...] = (-0.10, -0.05, 0.00, 0.05, 0.10)
+KERF_COMB_DELTAS_MM: Tuple[float, ...] = (-0.20, -0.15, -0.10, -0.05, 0.00, 0.05, 0.10, 0.15, 0.20)
+INSERT_HOLE_EXTRA_DEPTH_MM = 1.5
+DEFAULT_CLR_FIT_MM = 0.20
+DEFAULT_SHEET_T_MM = 3.0
+KERF_TEST_SQUARE_MM = 20.0
+COUPON_BASE_T_MM = 2.0
+COUPON_HOLE_FLOOR_MM = 1.2
+COUPON_GAP_MM = 3.0
+COUPON_EDGE_MM = 2.0
+COUPON_NOTCH_W_MM = 3.0
+COUPON_CUT_OVERLAP_MM = 0.2
 MERGE_TOL = 1e-5
 LARGEST_SOLID_VOL_TOL = 1e-6
 
@@ -161,6 +188,26 @@ class BuildVersionResult:
     audit_manifest_path: Path
     unverified_critical_fits: Tuple[str, ...]
     warnings: Tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class SliceSpec:
+    part_keys: Tuple[str, ...]
+    bbox_min_mm: Tuple[float, float, float]
+    bbox_max_mm: Tuple[float, float, float]
+    slice_id: str = "sub01"
+    print_up: Optional[Tuple[float, float, float]] = None
+
+
+@dataclass(frozen=True)
+class CouponGenResult:
+    project_dir: Path
+    version: str
+    coupons_dir: Path
+    generated_files: Tuple[Mapping[str, object], ...]
+    csv_path: Path
+    manifest_path: Path
+    warnings: Tuple[str, ...] = ()
 
 
 def register_pro_exporter(exporter: Callable[..., Dict[str, object]]) -> None:
@@ -1902,6 +1949,14 @@ def build_project_version(
         raise PipelineExecutionError(f"invalid build_project return value: {exc}") from None
     except CadGeometryError as exc:
         raise PipelineGeometryError(str(exc)) from None
+    if any(fp.process == "laser" for fp in assembly_result.flat_patterns):
+        try:
+            _check_laser_safety(params_doc, assembly_result, "export laser cut files")
+        except CadSafetyError:
+            stale_mfg = out_dir / "mfg"
+            if stale_mfg.exists():
+                shutil.rmtree(stale_mfg, ignore_errors=True)
+            raise
 
     merged_manifest = merge_native_audit_manifest(
         project_doc, params_doc, spec_doc, assembly_result, evaluated_params=evaluated.values
@@ -2001,5 +2056,643 @@ def build_project_version(
         report_path=report_path,
         audit_manifest_path=audit_manifest_path,
         unverified_critical_fits=unverified_fits,
+        warnings=tuple(warnings_out),
+    )
+
+
+def _validate_vec3(raw: Any, label: str) -> Vec3:
+    try:
+        return _cad_validate_vec3(raw, label)
+    except CadValidationError as exc:
+        raise PipelineValidationError(str(exc)) from None
+
+
+def _validate_slices(slices: Sequence[SliceSpec]) -> Tuple[SliceSpec, ...]:
+    if isinstance(slices, (str, bytes)) or not isinstance(slices, Sequence):
+        raise PipelineValidationError("slices must be a sequence of SliceSpec")
+    normalized: List[SliceSpec] = []
+    seen_pairs: Set[Tuple[str, str]] = set()
+    for idx, item in enumerate(slices):
+        if not isinstance(item, SliceSpec):
+            raise PipelineValidationError(f"slices[{idx}] must be SliceSpec, got {type(item).__name__}")
+        sid = item.slice_id
+        if type(sid) is not str or not SLICE_ID_RE.match(sid) or is_windows_reserved_stem(sid):
+            raise PipelineValidationError(f"slices[{idx}].slice_id is invalid: {sid!r}")
+        if isinstance(item.part_keys, (str, bytes)) or not isinstance(item.part_keys, Sequence) or not item.part_keys:
+            raise PipelineValidationError(f"slices[{idx}].part_keys must be a non-empty sequence of part keys")
+        part_keys: List[str] = []
+        for pk in item.part_keys:
+            try:
+                _validate_part_key(pk, f"slices[{idx}].part_keys")
+            except CadValidationError as exc:
+                raise PipelineValidationError(str(exc)) from None
+            pair = (sid, pk)
+            if pair in seen_pairs:
+                raise PipelineValidationError(f"duplicate (slice_id, part_key) pair: {pair!r}")
+            seen_pairs.add(pair)
+            part_keys.append(pk)
+        bmin = _validate_vec3(item.bbox_min_mm, f"slices[{idx}].bbox_min_mm")
+        bmax = _validate_vec3(item.bbox_max_mm, f"slices[{idx}].bbox_max_mm")
+        for axis_i, axis_name in enumerate(("X", "Y", "Z")):
+            span = bmax[axis_i] - bmin[axis_i]
+            if span < SLICE_MIN_BBOX_SPAN_MM:
+                raise PipelineValidationError(
+                    f"slices[{idx}] bbox span along {axis_name} must be >= {SLICE_MIN_BBOX_SPAN_MM} mm, got {span:.4f}"
+                )
+        pup: Optional[Vec3] = None
+        if item.print_up is not None:
+            pup = _validate_vec3(item.print_up, f"slices[{idx}].print_up")
+            norm = math.sqrt(pup[0] ** 2 + pup[1] ** 2 + pup[2] ** 2)
+            if norm <= 0.0:
+                raise PipelineValidationError(f"slices[{idx}].print_up must be non-zero")
+            pup = (pup[0] / norm, pup[1] / norm, pup[2] / norm)
+        normalized.append(
+            SliceSpec(part_keys=tuple(part_keys), bbox_min_mm=bmin, bbox_max_mm=bmax, slice_id=sid, print_up=pup)
+        )
+    return tuple(normalized)
+
+
+def _resolve_coupon_kinds(
+    kinds: Optional[Sequence[str]], processes: Sequence[str], has_slices: bool
+) -> Tuple[str, ...]:
+    if kinds is None:
+        if has_slices:
+            return ()
+        procs = set(processes)
+        auto: List[str] = []
+        if procs & FDM_COUPON_PROCESSES:
+            auto.extend(("fdm_insert", "fdm_fit"))
+        if "laser" in procs:
+            auto.append("laser_kerf")
+        return tuple(auto)
+    if isinstance(kinds, (str, bytes)) or not isinstance(kinds, Sequence):
+        raise PipelineValidationError("kinds must be a sequence of coupon kind names or None")
+    resolved: List[str] = []
+    for k in kinds:
+        if type(k) is not str or k not in COUPON_KINDS:
+            raise PipelineValidationError(f"unknown coupon kind {k!r}; expected one of {list(COUPON_KINDS)}")
+        if k not in resolved:
+            resolved.append(k)
+    return tuple(resolved)
+
+
+def _resolve_insert_sizes(insert_sizes: Sequence[str]) -> Tuple[Tuple[str, str, Mapping[str, Any]], ...]:
+    if isinstance(insert_sizes, (str, bytes)) or not isinstance(insert_sizes, Sequence) or not insert_sizes:
+        raise PipelineValidationError("insert_sizes must be a non-empty sequence of metric fastener sizes")
+    out: List[Tuple[str, str, Mapping[str, Any]]] = []
+    seen: Set[str] = set()
+    for raw in insert_sizes:
+        if type(raw) is not str or not raw.strip():
+            raise PipelineValidationError(f"invalid insert size: {raw!r}")
+        try:
+            fspec = get_fastener_spec(raw)
+        except CatalogNotFoundError as exc:
+            raise PipelineValidationError(str(exc)) from None
+        thread = str(fspec["thread"])
+        slug = thread.strip().lower().replace(".", "_")
+        if not IDENTIFIER_RE.match(f"insert_hole_{slug}"):
+            raise PipelineValidationError(f"insert size {raw!r} does not give a valid parameter key slug: {slug!r}")
+        ins = fspec.get("insert")
+        if not isinstance(ins, Mapping) or not all(is_finite_real(ins.get(k)) for k in ("pilot_d", "len", "min_wall")):
+            raise PipelineValidationError(f"catalog has no complete heat-set insert data for {thread!r}")
+        if slug not in seen:
+            seen.add(slug)
+            out.append((thread, slug, ins))
+    return tuple(out)
+
+
+def _referenced_library_materials(params_doc: Mapping[str, Any]) -> Tuple[str, ...]:
+    ids: Set[str] = set()
+    for section in ("fab", "params"):
+        block = params_doc.get(section, {})
+        if not isinstance(block, Mapping):
+            continue
+        for item in block.values():
+            ref = item.get("source_ref") if isinstance(item, Mapping) else None
+            if isinstance(ref, Mapping) and ref.get("library_kind") == "materials":
+                lib_id = ref.get("library_id")
+                if isinstance(lib_id, str) and lib_id.strip():
+                    ids.add(lib_id.strip())
+    return tuple(sorted(ids))
+
+
+def _check_laser_safety(params_doc: Mapping[str, Any], assembly_result: Optional[Any], purpose: str) -> None:
+    if assembly_result is not None:
+        for entry in assembly_result.parts:
+            if entry.laser_safe is False:
+                raise CadSafetyError(f"laser_safe is False for part {entry.key!r}; refusing to {purpose}")
+        for fp in assembly_result.flat_patterns:
+            if fp.laser_safe is False:
+                raise CadSafetyError(f"laser_safe is False for flat pattern {fp.part_key!r}; refusing to {purpose}")
+
+    material_ids = _referenced_library_materials(params_doc)
+    if not material_ids:
+        return
+    try:
+        library_dir = env_setup.resolve_env_paths().library_dir
+    except env_setup.EnvBoundaryError as exc:
+        raise PipelineValidationError(
+            f"cannot resolve the personal library to check laser_safe of materials {list(material_ids)}: {exc}"
+        ) from None
+    for mat_id in material_ids:
+        mat_file = library_dir / "materials" / f"{mat_id}.json"
+        if not mat_file.is_file():
+            continue
+        try:
+            rec: Mapping[str, Any] = load_record(library_dir, "materials", mat_id)
+        except LibraryError:
+            # 理由: 検証に通らない材料レコードでも laser_safe: false と書いてあれば止める。検証エラーを理由に安全確認を飛ばさない
+            rec = _read_json_strict(mat_file, f"materials/{mat_id}")
+        if rec.get("laser_safe") is False:
+            raise CadSafetyError(
+                f"laser_safe is False for referenced material materials/{mat_id}; refusing to {purpose}"
+            )
+
+
+def _is_valid_shape(shape: Any) -> bool:
+    flag = getattr(shape, "is_valid", None)
+    if callable(flag):
+        flag = flag()
+    return bool(flag)
+
+
+def _export_coupon_mesh_pair(
+    b3d: Any,
+    solid: Any,
+    print_up: Optional[Vec3],
+    coupons_dir: Path,
+    stem: str,
+    meta: Mapping[str, object],
+    *,
+    mesh_tol_mm: float = 0.02,
+    mesh_angular_rad: float = 0.1,
+) -> List[Dict[str, object]]:
+    aligned = _align_for_print(solid, print_up)
+    aligned_solids = list(aligned.solids()) if hasattr(aligned, "solids") else []
+    if len(aligned_solids) != 1 or not _is_valid_shape(aligned_solids[0]):
+        raise PipelineGeometryError(
+            f"coupon {stem!r} must be one valid closed solid, got {len(aligned_solids)} solid(s)"
+        )
+    single = aligned_solids[0]
+    bb = single.bounding_box()
+    extents = [round(float(bb.size.X), 6), round(float(bb.size.Y), 6), round(float(bb.size.Z), 6)]
+    out_3mf = coupons_dir / f"{stem}.3mf"
+    out_stl = coupons_dir / f"{stem}.stl"
+    mesher = b3d.Mesher(unit=b3d.Unit.MM)
+    mesher.add_shape(single)
+    mesher.write(str(out_3mf))
+    b3d.export_stl(single, str(out_stl), tolerance=mesh_tol_mm, angular_tolerance=mesh_angular_rad, ascii_format=False)
+    return [
+        {
+            "format": fmt,
+            "stem": stem,
+            "path": str(path),
+            "size_bytes": path.stat().st_size,
+            "extents_mm": extents,
+            "volume_mm3": round(float(single.volume), 6),
+            **meta,
+        }
+        for fmt, path in (("3mf", out_3mf), ("stl", out_stl))
+    ]
+
+
+def _build_fdm_insert_coupon(
+    b3d: Any,
+    size_label: str,
+    size_slug: str,
+    base_pilot_d: float,
+    insert_len: float,
+    min_wall: float,
+) -> Tuple[Any, Dict[str, object]]:
+    diameters = [round(base_pilot_d + d, 4) for d in INSERT_DELTAS_MM]
+    if min(diameters) <= 0.0 or insert_len <= 0.0 or min_wall <= 0.0:
+        raise PipelineValidationError(
+            f"fdm_insert coupon for {size_label} needs positive pilot diameters, insert length and wall, got "
+            f"diameters={diameters}, insert_len={insert_len}, min_wall={min_wall}"
+        )
+    hole_depth = round(insert_len + INSERT_HOLE_EXTRA_DEPTH_MM, 4)
+    boss_h = round(hole_depth + COUPON_HOLE_FLOOR_MM, 4)
+    boss_ods = [round(d + 2.0 * min_wall, 4) for d in diameters]
+    pitch = round(max(boss_ods) + COUPON_GAP_MM, 4)
+    plate_w = round(len(diameters) * pitch + 2.0 * COUPON_EDGE_MM, 4)
+    plate_d = round(max(boss_ods) + 2.0 * COUPON_EDGE_MM, 4)
+    center_idx = (len(diameters) + 1) / 2.0
+
+    solid = b3d.Box(plate_w, plate_d, COUPON_BASE_T_MM, align=(b3d.Align.CENTER, b3d.Align.CENTER, b3d.Align.MIN))
+    holes_meta: List[Dict[str, object]] = []
+    for idx, (delta, dia, od) in enumerate(zip(INSERT_DELTAS_MM, diameters, boss_ods), start=1):
+        cx = round((idx - center_idx) * pitch, 4)
+        boss = b3d.Cylinder(radius=od / 2.0, height=boss_h, align=(b3d.Align.CENTER, b3d.Align.CENTER, b3d.Align.MIN))
+        solid = solid + boss.moved(b3d.Pos(cx, 0.0, 0.0))
+        hole = b3d.Cylinder(
+            radius=dia / 2.0,
+            height=hole_depth + COUPON_CUT_OVERLAP_MM,
+            align=(b3d.Align.CENTER, b3d.Align.CENTER, b3d.Align.MAX),
+        )
+        solid = solid - hole.moved(b3d.Pos(cx, 0.0, boss_h + COUPON_CUT_OVERLAP_MM))
+        holes_meta.append(
+            {
+                "index": idx,
+                "delta_mm": round(delta, 4),
+                "diameter_mm": dia,
+                "boss_od_mm": od,
+                "wall_mm": round(min_wall, 4),
+                "center_x_mm": cx,
+            }
+        )
+    notch = b3d.Box(
+        COUPON_EDGE_MM,
+        COUPON_NOTCH_W_MM,
+        COUPON_BASE_T_MM + 2.0 * COUPON_CUT_OVERLAP_MM,
+        align=(b3d.Align.MIN, b3d.Align.CENTER, b3d.Align.MIN),
+    )
+    solid = solid - notch.moved(b3d.Pos(-plate_w / 2.0 - COUPON_CUT_OVERLAP_MM, 0.0, -COUPON_CUT_OVERLAP_MM))
+    info: Dict[str, object] = {
+        "kind": "fdm_insert",
+        "size": size_label,
+        "size_slug": size_slug,
+        "param_key": f"insert_hole_{size_slug}",
+        "base_diameter_mm": round(base_pilot_d, 4),
+        "hole_depth_mm": hole_depth,
+        "boss_height_mm": boss_h,
+        "plate_extents_mm": [plate_w, plate_d, COUPON_BASE_T_MM],
+        "reference_notch": "-X edge, next to hole 1",
+        "holes": holes_meta,
+    }
+    return solid, info
+
+
+def _build_fdm_fit_coupon(b3d: Any, base_clr: float) -> Tuple[Any, Dict[str, object]]:
+    peg_w, peg_d, peg_h = 8.0, 10.0, 4.0
+    plate_h = 8.0
+    slot_depth = 10.0
+    pitch = 15.0
+    plate_w = len(FIT_DELTAS_MM) * pitch + 2.0 * COUPON_EDGE_MM
+    plate_d = 34.0
+    sprue_w, sprue_len, sprue_h = 1.2, 1.5, 2.0
+    lip_h, lip_w, lip_len = 1.6, 1.2, 18.0
+    lip_x = 20.0
+    nut_x, nut_y = -20.0, -6.0
+    clrs = [round(base_clr + d, 4) for d in FIT_DELTAS_MM]
+    slot_widths = [round(peg_w + 2.0 * c, 4) for c in clrs]
+    if min(slot_widths) <= 0.0:
+        raise PipelineValidationError(f"fdm_fit coupon slot widths must be positive, got {slot_widths}")
+    center_idx = (len(FIT_DELTAS_MM) + 1) / 2.0
+
+    solid = b3d.Box(plate_w, plate_d, plate_h, align=(b3d.Align.CENTER, b3d.Align.CENTER, b3d.Align.MIN))
+    slots_meta: List[Dict[str, object]] = []
+    for idx, (delta, clr, slot_w) in enumerate(zip(FIT_DELTAS_MM, clrs, slot_widths), start=1):
+        cx = round((idx - center_idx) * pitch, 4)
+        slot_cut = b3d.Box(
+            slot_w,
+            slot_depth + COUPON_CUT_OVERLAP_MM,
+            plate_h + 2.0 * COUPON_CUT_OVERLAP_MM,
+            align=(b3d.Align.CENTER, b3d.Align.MAX, b3d.Align.MIN),
+        )
+        solid = solid - slot_cut.moved(b3d.Pos(cx, plate_d / 2.0 + COUPON_CUT_OVERLAP_MM, -COUPON_CUT_OVERLAP_MM))
+        slots_meta.append(
+            {"index": idx, "delta_mm": round(delta, 4), "clearance_mm": clr, "slot_width_mm": slot_w, "center_x_mm": cx}
+        )
+
+    m3_spec = get_fastener_spec("M3")
+    nut_s = round(float(m3_spec["nut"]["s"]) + 2.0 * base_clr, 4)
+    nut_m = round(float(m3_spec["nut"]["m"]) + base_clr, 4)
+    nut_r_circ = nut_s / math.sqrt(3.0)
+    hex_pts = [
+        b3d.Vector(nut_r_circ * math.cos(math.radians(60.0 * k)), nut_r_circ * math.sin(math.radians(60.0 * k)), 0.0)
+        for k in range(6)
+    ]
+    hex_face = b3d.Face(b3d.Wire.make_polygon(hex_pts, close=True))
+    nut_pocket = b3d.extrude(hex_face, amount=nut_m + COUPON_CUT_OVERLAP_MM)
+    solid = solid - nut_pocket.moved(b3d.Pos(nut_x, nut_y, plate_h - nut_m))
+    nut_through = b3d.Cylinder(
+        radius=float(m3_spec["clearance_mm"][2]) / 2.0,
+        height=plate_h + 2.0 * COUPON_CUT_OVERLAP_MM,
+        align=(b3d.Align.CENTER, b3d.Align.CENTER, b3d.Align.MIN),
+    )
+    solid = solid - nut_through.moved(b3d.Pos(nut_x, nut_y, -COUPON_CUT_OVERLAP_MM))
+
+    lip = b3d.Box(
+        lip_len, lip_w, lip_h + COUPON_CUT_OVERLAP_MM, align=(b3d.Align.CENTER, b3d.Align.MIN, b3d.Align.MIN)
+    )
+    solid = solid + lip.moved(b3d.Pos(lip_x, -plate_d / 2.0 + COUPON_EDGE_MM, plate_h - COUPON_CUT_OVERLAP_MM))
+    groove_w = round(lip_w + 2.0 * base_clr, 4)
+    groove_depth = round(lip_h + base_clr, 4)
+    groove = b3d.Box(
+        lip_len, groove_w, groove_depth + COUPON_CUT_OVERLAP_MM, align=(b3d.Align.CENTER, b3d.Align.MIN, b3d.Align.MIN)
+    )
+    groove_y = -plate_d / 2.0 + 2.0 * COUPON_EDGE_MM + lip_w + COUPON_GAP_MM
+    solid = solid - groove.moved(b3d.Pos(lip_x, groove_y, plate_h - groove_depth))
+
+    sprue = b3d.Box(
+        sprue_w, sprue_len + 2.0 * COUPON_CUT_OVERLAP_MM, sprue_h, align=(b3d.Align.CENTER, b3d.Align.MAX, b3d.Align.MIN)
+    )
+    solid = solid + sprue.moved(b3d.Pos(0.0, -plate_d / 2.0 + COUPON_CUT_OVERLAP_MM, 0.0))
+    peg = b3d.Box(peg_w, peg_d, peg_h, align=(b3d.Align.CENTER, b3d.Align.MAX, b3d.Align.MIN))
+    solid = solid + peg.moved(b3d.Pos(0.0, -plate_d / 2.0 - sprue_len, 0.0))
+
+    info: Dict[str, object] = {
+        "kind": "fdm_fit",
+        "param_key": "clr_fit",
+        "base_clearance_mm": round(base_clr, 4),
+        "peg_width_mm": peg_w,
+        "slots": slots_meta,
+        "m3_nut_pocket_across_flats_mm": nut_s,
+        "m3_nut_pocket_depth_mm": round(nut_m, 4),
+        "lip_groove_step_mm": {"lip_w": lip_w, "lip_h": lip_h, "groove_w": groove_w, "groove_depth": groove_depth},
+    }
+    return solid, info
+
+
+def _build_laser_kerf_coupon_svg(sheet_t: float) -> Tuple[str, List[float], Dict[str, object]]:
+    slot_widths = [round(sheet_t + d, 4) for d in KERF_COMB_DELTAS_MM]
+    if min(slot_widths) <= 0.0:
+        raise PipelineValidationError(f"laser_kerf comb slot widths must be positive, got {slot_widths} (sheet_t={sheet_t})")
+    slot_depth = 10.0
+    tooth_w = 4.0
+    comb_h = 22.0
+
+    pts: List[Tuple[float, float]] = [(0.0, 0.0), (0.0, comb_h)]
+    x_cur = 0.0
+    slots_meta: List[Dict[str, object]] = []
+    for idx, (delta, sw) in enumerate(zip(KERF_COMB_DELTAS_MM, slot_widths), start=1):
+        x_cur = round(x_cur + tooth_w, 4)
+        x_end = round(x_cur + sw, 4)
+        pts.extend([(x_cur, comb_h), (x_cur, comb_h - slot_depth), (x_end, comb_h - slot_depth), (x_end, comb_h)])
+        slots_meta.append({"index": idx, "delta_mm": round(delta, 4), "slot_width_mm": sw, "x_start_mm": x_cur})
+        x_cur = x_end
+    comb_w = round(x_cur + tooth_w, 4)
+    pts.extend([(comb_w, comb_h), (comb_w, 0.0), (0.0, 0.0)])
+
+    sq_x0 = round(comb_w + COUPON_GAP_MM, 4)
+    sq = KERF_TEST_SQUARE_MM
+    square_pts = [(sq_x0, 0.0), (sq_x0 + sq, 0.0), (sq_x0 + sq, sq), (sq_x0, sq), (sq_x0, 0.0)]
+
+    fp = FlatPatternEntry(
+        part_key="coupon_laser_kerf",
+        process="laser",
+        outer_wires=(tuple(pts), tuple(square_pts)),
+        inner_wires=(),
+        thickness_mm=sheet_t,
+        kerf_mm=0.0,
+        slot_fit_mm=0.0,
+        laser_safe=True,
+    )
+    outers, inners, engraves = _compensate_flat_pattern(fp, "slicer_lightburn")
+    svg_text, extents = _render_flat_pattern_svg(fp, outers, inners, engraves, "slicer_lightburn")
+    info: Dict[str, object] = {
+        "kind": "laser_kerf",
+        "param_keys": ["kerf_mm", "slot_fit_mm"],
+        "sheet_t_mm": round(sheet_t, 4),
+        "kerf_square_mm": [sq, sq],
+        "kerf_applied_in_cad": False,
+        "slots": slots_meta,
+    }
+    return svg_text, extents, info
+
+
+def _aabb_center(solid: Any) -> Vec3:
+    bb = solid.bounding_box()
+    return (
+        round((float(bb.min.X) + float(bb.max.X)) / 2.0, 6),
+        round((float(bb.min.Y) + float(bb.max.Y)) / 2.0, 6),
+        round((float(bb.min.Z) + float(bb.max.Z)) / 2.0, 6),
+    )
+
+
+def _slice_components(b3d: Any, part_solid: Any, sl: SliceSpec, part_key: str) -> List[Any]:
+    size = [sl.bbox_max_mm[i] - sl.bbox_min_mm[i] for i in range(3)]
+    center = [(sl.bbox_min_mm[i] + sl.bbox_max_mm[i]) / 2.0 for i in range(3)]
+    slice_box = b3d.Box(size[0], size[1], size[2]).moved(b3d.Pos(center[0], center[1], center[2]))
+    try:
+        sliced = part_solid & slice_box
+    except Exception as exc:
+        raise PipelineGeometryError(
+            f"sub_slice_boolean_failed: slice {sl.slice_id!r} part {part_key!r}: {type(exc).__name__}: {exc}"
+        ) from None
+    raw = list(sliced.solids()) if sliced is not None and hasattr(sliced, "solids") else []
+    comps = [c for c in raw if float(c.volume) > SLICE_MIN_COMPONENT_VOLUME_MM3]
+    if not comps:
+        raise PipelineGeometryError(
+            f"empty_sub_slice_intersection: slice {sl.slice_id!r} part {part_key!r} has no solid larger than "
+            f"{SLICE_MIN_COMPONENT_VOLUME_MM3} mm^3 inside the bbox"
+        )
+    for c in comps:
+        if not _is_valid_shape(c):
+            raise PipelineGeometryError(
+                f"non_watertight_sub_slice: slice {sl.slice_id!r} part {part_key!r} gave an invalid solid"
+            )
+    comps.sort(key=lambda c: (-round(float(c.volume), 6), _aabb_center(c)))
+    return comps
+
+
+def generate_project_coupons(
+    project_dir: Union[Path, str],
+    version: str,
+    *,
+    kinds: Optional[Sequence[str]] = None,
+    insert_sizes: Sequence[str] = ("M3",),
+    slices: Sequence[SliceSpec] = (),
+) -> CouponGenResult:
+    if type(version) is not str or not VERSION_RE.match(version) or is_windows_reserved_stem(version):
+        raise PipelineValidationError(f"version must match {VERSION_RE.pattern}, got {version!r}")
+    proj_root = _check_not_legacy(project_dir, "project_dir")
+    if not proj_root.is_dir():
+        raise PipelineValidationError(f"project_dir is not an existing directory: {proj_root}")
+
+    project_path = _checked_project_file(proj_root, "project.json", "project.json")
+    project_doc = _validate_project_doc(_read_json_strict(project_path, "project.json"))
+    params_path = _checked_project_file(proj_root, Path("params") / f"{version}.json", f"params/{version}.json")
+    try:
+        params_doc = load_params_doc(params_path)
+        evaluated = evaluate_params(params_doc)
+    except ParamsError as exc:
+        raise PipelineValidationError(f"params/{version}.json: {exc}") from None
+
+    validated_slices = _validate_slices(slices)
+    resolved_kinds = _resolve_coupon_kinds(kinds, project_doc["processes"], bool(validated_slices))
+    if not resolved_kinds and not validated_slices:
+        raise PipelineValidationError("no coupon kinds or slices selected to generate")
+    insert_specs = _resolve_insert_sizes(insert_sizes) if "fdm_insert" in resolved_kinds else ()
+
+    coupons_dir = _checked_project_file(
+        proj_root, Path("out") / "coupons" / "coupons_manifest.json", "out/coupons", must_exist=False
+    ).parent
+    csv_path = _checked_project_file(
+        proj_root, Path("measurements") / "coupons.csv", "measurements/coupons.csv", must_exist=False
+    )
+
+    model_exists = (proj_root / "model.py").exists()
+    assembly_result: Optional[Any] = None
+    if validated_slices or ("laser_kerf" in resolved_kinds and model_exists):
+        model_path = _checked_project_file(proj_root, "model.py", "model.py")
+        raw_output = _load_and_run_model(model_path, version, proj_root, evaluated)
+        try:
+            assembly_result = normalize_project_output(raw_output)
+        except CadValidationError as exc:
+            raise PipelineExecutionError(f"invalid build_project return value: {exc}") from None
+        except CadGeometryError as exc:
+            raise PipelineGeometryError(str(exc)) from None
+
+    if "laser_kerf" in resolved_kinds:
+        try:
+            _check_laser_safety(params_doc, assembly_result, "generate the laser_kerf coupon")
+        except CadSafetyError:
+            stale_svg = coupons_dir / "coupon_laser_kerf.svg"
+            if stale_svg.is_file() or stale_svg.is_symlink():
+                stale_svg.unlink()
+            raise
+
+    part_map: Dict[str, Any] = {} if assembly_result is None else {p.key: p for p in assembly_result.parts}
+    for sl in validated_slices:
+        for pk in sl.part_keys:
+            if pk not in part_map:
+                raise PipelineValidationError(f"unknown part_key in slice {sl.slice_id!r}: {pk!r}")
+
+    b3d: Any = None
+    if validated_slices or {"fdm_insert", "fdm_fit"} & set(resolved_kinds):
+        try:
+            import build123d as b3d
+        except ImportError as exc:
+            raise PipelineExecutionError(
+                "build123d is required for 3D coupon and slice generation; run inside the CAD venv"
+            ) from exc
+
+    pending_meshes: List[Tuple[Any, Optional[Vec3], str, Dict[str, object]]] = []
+    pending_svgs: List[Tuple[str, str, List[float], Dict[str, object]]] = []
+    coupons_meta: List[Dict[str, object]] = []
+    slices_meta: List[Dict[str, object]] = []
+    csv_templates: List[Dict[str, object]] = []
+    warnings_out: List[str] = []
+
+    def _template(coupon_id: str, target_kind: str, param_key: str, how: str) -> Dict[str, object]:
+        return {
+            "coupon_id": coupon_id,
+            "target_kind": target_kind,
+            "target_id_hint": "<machine_id>" if target_kind == "machines" else "<material_id>",
+            "param_key": param_key,
+            "unit": "mm",
+            "recommended_measurement": how,
+        }
+
+    for size_label, size_slug, ins in insert_specs:
+        pilot_key = f"insert_hole_{size_slug}"
+        base_d = float(evaluated.values.get(pilot_key, float(ins["pilot_d"])))
+        ins_len = float(evaluated.values.get(f"insert_len_{size_slug}", float(ins["len"])))
+        solid, info = _build_fdm_insert_coupon(b3d, size_label, size_slug, base_d, ins_len, float(ins["min_wall"]))
+        pending_meshes.append((solid, None, f"coupon_fdm_insert_{size_slug}", {"kind": "fdm_insert", "size": size_label}))
+        coupons_meta.append(info)
+        csv_templates.append(_template(
+            f"fdm_insert_{size_slug}_{version}", "machines", pilot_key,
+            f"Press a {size_label} heat-set insert into holes 1..5 of 3 coupons; for each coupon enter the diameter "
+            "(holes[].diameter_mm) of the best hole as m1, m2, m3",
+        ))
+
+    if "fdm_fit" in resolved_kinds:
+        base_clr = float(evaluated.values.get("clr_fit", DEFAULT_CLR_FIT_MM))
+        solid, info = _build_fdm_fit_coupon(b3d, base_clr)
+        pending_meshes.append((solid, None, "coupon_fdm_fit", {"kind": "fdm_fit"}))
+        coupons_meta.append(info)
+        csv_templates.append(_template(
+            f"fdm_fit_{version}", "machines", "clr_fit",
+            "Try the peg in slots 1..5 of 3 coupons; for each coupon enter the per-side clearance "
+            "(slots[].clearance_mm) of the tightest slot that slides without force as m1, m2, m3",
+        ))
+
+    if "laser_kerf" in resolved_kinds:
+        sheet_t = float(evaluated.values.get("sheet_t", DEFAULT_SHEET_T_MM))
+        svg_text, extents, info = _build_laser_kerf_coupon_svg(sheet_t)
+        pending_svgs.append(("coupon_laser_kerf", svg_text, extents, {"kind": "laser_kerf"}))
+        coupons_meta.append(info)
+        csv_templates.append(_template(
+            f"laser_kerf_{version}", "materials", "kerf_mm",
+            f"Measure the {KERF_TEST_SQUARE_MM:g} mm test square along X, along Y and along X again; enter "
+            f"({KERF_TEST_SQUARE_MM:g} - measured) of each as m1, m2, m3",
+        ))
+        csv_templates.append(_template(
+            f"laser_slot_fit_{version}", "materials", "slot_fit_mm",
+            "On 3 combs find the tightest slot that takes the sheet; enter (slot width - sheet_t) of each as m1, m2, m3",
+        ))
+
+    for sl in validated_slices:
+        for pk in sl.part_keys:
+            entry = part_map[pk]
+            comps = _slice_components(b3d, entry.solid.solids()[0], sl, pk)
+            up = sl.print_up if sl.print_up is not None else entry.print_up
+            base_meta: Dict[str, object] = {"kind": "slice", "slice_id": sl.slice_id, "part_key": pk}
+            if len(comps) == 1:
+                stems = [f"slice_{sl.slice_id}_{pk}"]
+                pending_meshes.append((comps[0], up, stems[0], base_meta))
+            else:
+                warnings_out.append(f"slice {sl.slice_id!r} part {pk!r} split into {len(comps)} components")
+                stems = [f"slice_{sl.slice_id}_{pk}__{i}" for i in range(1, len(comps) + 1)]
+                for i, (comp, stem) in enumerate(zip(comps, stems), start=1):
+                    pending_meshes.append(
+                        (comp, up, stem, {**base_meta, "component_index": i, "component_count": len(comps)})
+                    )
+            slices_meta.append(
+                {
+                    "slice_id": sl.slice_id,
+                    "part_key": pk,
+                    "bbox_min_mm": list(sl.bbox_min_mm),
+                    "bbox_max_mm": list(sl.bbox_max_mm),
+                    "print_up": list(up) if up is not None else None,
+                    "component_count": len(comps),
+                    "component_volumes_mm3": [round(float(c.volume), 6) for c in comps],
+                    "stems": stems,
+                }
+            )
+
+    manifest_path = coupons_dir / "coupons_manifest.json"
+    stems = [stem for _, _, stem, _ in pending_meshes] + [stem for stem, _, _, _ in pending_svgs]
+    folded = [stem.casefold() for stem in stems]
+    clashes = sorted({stem for stem, key in zip(stems, folded) if folded.count(key) > 1})
+    if clashes:
+        raise PipelineValidationError(f"output file names collide (case-insensitive): {clashes}")
+    planned = [proj_root / "out", coupons_dir, manifest_path]
+    planned += [coupons_dir / f"{stem}.{ext}" for _, _, stem, _ in pending_meshes for ext in ("3mf", "stl")]
+    planned += [coupons_dir / f"{stem}.svg" for stem, _, _, _ in pending_svgs]
+    if not csv_path.exists():
+        planned.append(csv_path)
+    linked = [str(path) for path in planned if path.is_symlink()]
+    if linked:
+        raise PipelineValidationError(f"output paths must not be symlinks: {linked}")
+
+    coupons_dir.mkdir(parents=True, exist_ok=True)
+    generated_files: List[Dict[str, object]] = []
+    for solid, pup, stem, meta in pending_meshes:
+        generated_files.extend(_export_coupon_mesh_pair(b3d, solid, pup, coupons_dir, stem, meta))
+    for stem, svg_text, extents, meta in pending_svgs:
+        out_svg = coupons_dir / f"{stem}.svg"
+        _write_text_lf(out_svg, svg_text)
+        generated_files.append(
+            {"format": "svg", "stem": stem, "path": str(out_svg), "size_bytes": out_svg.stat().st_size,
+             "extents_mm": extents, **meta}
+        )
+
+    if not csv_path.exists():
+        _write_text_lf(csv_path, ",".join(COUPON_CSV_HEADERS) + "\n")
+
+    env_setup.atomic_write_json(
+        manifest_path,
+        {
+            "schema_version": 1,
+            "version": version,
+            "kinds": list(resolved_kinds),
+            "coupons": coupons_meta,
+            "slices": slices_meta,
+            "files": generated_files,
+            "csv_headers": list(COUPON_CSV_HEADERS),
+            "csv_row_templates": csv_templates,
+            "warnings": warnings_out,
+        },
+    )
+    return CouponGenResult(
+        project_dir=proj_root,
+        version=version,
+        coupons_dir=coupons_dir,
+        generated_files=tuple(generated_files),
+        csv_path=csv_path,
+        manifest_path=manifest_path,
         warnings=tuple(warnings_out),
     )
